@@ -651,6 +651,7 @@ struct FreeJournalBoard: View {
     @State private var draftSearch = ""
     @State private var boardName = "未命名手帐"
     @State private var renameBoard = false
+    @State private var covers: [URL: Data] = [:]
     @State private var names: [URL: String] = [:]
     @State private var pendingDelete: URL?
     @State private var confirmDelete = false
@@ -662,6 +663,8 @@ struct FreeJournalBoard: View {
     @State private var inkWidth: CGFloat = 4
     @State private var erasing = false
     @State private var penKind = 0
+    @State private var guideX: CGFloat?
+    @State private var guideY: CGFloat?
     @Environment(\.scenePhase) private var scenePhase
     private var scale: CGFloat { min(8, max(0.1, zoom * zoomDelta)) }
     private var folder: URL { JournalCaptureArchive.folder.deletingLastPathComponent().appendingPathComponent("FreeJournalBoards", isDirectory: true) }
@@ -689,6 +692,8 @@ struct FreeJournalBoard: View {
                         .position(x: geo.size.width / 2 + pan.width + panDelta.width + item.x * scale,
                                   y: geo.size.height / 2 + pan.height + panDelta.height + item.y * scale)
                 }
+                if let x = guideX { Path { path in let px = geo.size.width / 2 + pan.width + x * scale; path.move(to: CGPoint(x: px, y: 0)); path.addLine(to: CGPoint(x: px, y: geo.size.height)) }.stroke(.blue, style: StrokeStyle(lineWidth: 1, dash: [4, 4])).allowsHitTesting(false) }
+                if let y = guideY { Path { path in let py = geo.size.height / 2 + pan.height + y * scale; path.move(to: CGPoint(x: 0, y: py)); path.addLine(to: CGPoint(x: geo.size.width, y: py)) }.stroke(.blue, style: StrokeStyle(lineWidth: 1, dash: [4, 4])).allowsHitTesting(false) }
                 FreeJournalInk(canvas: inkCanvas, data: $inkData, active: drawingMode,
                                offset: CGSize(width: geo.size.width / 2 + pan.width + panDelta.width, height: geo.size.height / 2 + pan.height + panDelta.height),
                                scale: scale, color: UIColor(inkColor), width: inkWidth, erasing: erasing, penKind: penKind)
@@ -764,9 +769,12 @@ struct FreeJournalBoard: View {
                     Button("重命名当前手帐") { history = false; renameBoard = true }
                     ForEach(drafts.filter { draftSearch.isEmpty || (names[$0] ?? "未命名手帐").localizedCaseInsensitiveContains(draftSearch) }, id: \.self) { url in
                         Button { restore(url) } label: {
-                            VStack(alignment: .leading) {
+                            HStack {
+                                if let bytes = covers[url] { FreeJournalPreview(id: UUID(uuidString: url.deletingPathExtension().lastPathComponent) ?? UUID(), data: bytes).frame(width: 56, height: 56).clipped() }
+                                VStack(alignment: .leading) {
                                 Text(names[url] ?? "未命名手帐")
                                 Text(url.resourceValuesSafeDate, style: .date).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                         }.swipeActions { Button("删除", role: .destructive) { pendingDelete = url; confirmDelete = true } }
                     }
@@ -801,8 +809,15 @@ struct FreeJournalBoard: View {
                 let x = initial.x + value.translation.width / scale
                 let y = initial.y + value.translation.height / scale
                 let gx = (x / 24).rounded() * 24, gy = (y / 24).rounded() * 24
-                items[index].x = abs(x - gx) * scale < 6 ? gx : x
-                items[index].y = abs(y - gy) * scale < 6 ? gy : y
+                let others = items.filter { $0.id != item.id }
+                let xs = others.flatMap { other in [other.x, other.x - other.width / 2 + initial.width / 2, other.x + other.width / 2 - initial.width / 2] }
+                let ys = others.flatMap { other in [other.y, other.y - other.height / 2 + initial.height / 2, other.y + other.height / 2 - initial.height / 2] }
+                let sx = xs.min(by: { abs($0 - x) < abs($1 - x) })
+                let sy = ys.min(by: { abs($0 - y) < abs($1 - y) })
+                guideX = sx.flatMap { abs($0 - x) * scale < 8 ? $0 : nil }
+                guideY = sy.flatMap { abs($0 - y) * scale < 8 ? $0 : nil }
+                items[index].x = guideX ?? (abs(x - gx) * scale < 6 ? gx : x)
+                items[index].y = guideY ?? (abs(y - gy) * scale < 6 ? gy : y)
             }.onEnded { _ in
                 finishObjectGesture()
             })
@@ -845,6 +860,7 @@ struct FreeJournalBoard: View {
         }.frame(width: item.width * scale, height: item.height * scale)
     }
     private func finishObjectGesture() {
+        guideX = nil; guideY = nil
         if let before = dragStart { undo.append(before); if undo.count > 30 { undo.removeFirst() }; redo.removeAll(); dragStart = nil; save() }
     }
     private func checkpoint() { undo.append(items); if undo.count > 30 { undo.removeFirst() }; redo.removeAll() }
@@ -870,10 +886,13 @@ struct FreeJournalBoard: View {
     }
     private func refreshDrafts() {
         drafts = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? []).filter { $0.pathExtension == "json" }.sorted { $0.resourceValuesSafeDate > $1.resourceValuesSafeDate }
-        names = Dictionary(uniqueKeysWithValues: drafts.map { url in
-            let name = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(FreeJournalRecord.self, from: $0) }?.name ?? "未命名手帐"
-            return (url, name)
-        })
+        names = [:]; covers = [:]
+        for url in drafts {
+            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
+            let record = try? JSONDecoder().decode(FreeJournalRecord.self, from: bytes)
+            names[url] = record?.name ?? "未命名手帐"
+            if let photo = record?.items.first(where: { $0.photo != nil })?.photo, let thumb = PrintFrame.thumbnail(photo, limit: 160) { covers[url] = UIImage(cgImage: thumb).jpegData(compressionQuality: 0.8) }
+        }
     }
     private func restore(_ url: URL) {
         do {
