@@ -5,7 +5,7 @@ struct DualDevices {
     let rear: AVCaptureDevice
     let front: AVCaptureDevice
 
-    static func discover() -> DualDevices? {
+    static func discover() -> [DualDevices] {
         let discovery = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.builtInWideAngleCamera, .builtInUltraWideCamera, .builtInTrueDepthCamera],
             mediaType: .video, position: .unspecified)
@@ -13,14 +13,15 @@ struct DualDevices {
         let devices = discovery.devices.filter { camera in
             camera.formats.contains { $0.isMultiCamSupported }
         }
+        var matches = [DualDevices]()
         for rear in devices where rear.position == .back {
             for front in devices where front.position == .front {
                 if sets.contains(where: { $0.contains(rear) && $0.contains(front) }) {
-                    return DualDevices(rear: rear, front: front)
+                    matches.append(DualDevices(rear: rear, front: front))
                 }
             }
         }
-        return nil
+        return matches
     }
 
     // Set the frame duration on the input as well as the device. MultiCam

@@ -1445,6 +1445,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         let image = CIImage(cvPixelBuffer: buffer)
         guard !stopped, !failed else { return }
         let now = CACurrentMediaTime()
+        display(sampleBuffer, rearCamera: output === rearOutput)
         if output === rearOutput { rearFrame = image; rearTime = now }
         else { frontFrame = image; frontTime = now }
         guard rearFrame != nil, frontFrame != nil else { return }
@@ -1483,8 +1484,28 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
 
     private let session = AVCaptureMultiCamSession()
     private let work = DispatchQueue(label: "finnera.multicam")
-    private let rear = AVCaptureVideoPreviewLayer()
-    private let front = AVCaptureVideoPreviewLayer()
+    // Display the exact two capture streams, avoiding extra preview connections.
+    private let rear = AVSampleBufferDisplayLayer()
+    private let front = AVSampleBufferDisplayLayer()
+    private let rearDelivery = DispatchSemaphore(value: 1)
+    private let frontDelivery = DispatchSemaphore(value: 1)
+
+    private func display(_ sample: CMSampleBuffer, rearCamera: Bool) {
+        let target = rearCamera ? rear : front
+        if #available(iOS 17, *) {
+            let renderer = target.sampleBufferRenderer
+            if renderer.status == .failed { renderer.flush() }
+            if renderer.isReadyForMoreMediaData { renderer.enqueue(sample) }
+        } else {
+            let slot = rearCamera ? rearDelivery : frontDelivery
+            guard slot.wait(timeout: .now()) == .success else { return }
+            DispatchQueue.main.async {
+                defer { slot.signal() }
+                if target.status == .failed { target.flush() }
+                if target.isReadyForMoreMediaData { target.enqueue(sample) }
+            }
+        }
+    }
     private let status = UILabel()
     private var rearTime = 0.0, frontTime = 0.0
     private var streaming = false
@@ -1512,7 +1533,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         super.init(frame: frame)
         rear.videoGravity = .resizeAspectFill; front.videoGravity = .resizeAspectFill
         layer.addSublayer(rear); layer.addSublayer(front); layer.addSublayer(gradedLayer)
-        front.cornerRadius = 16; front.masksToBounds = true
+        rear.masksToBounds = true; front.masksToBounds = true; front.cornerRadius = 16
         status.text = NSLocalizedString("正在连接双摄…", comment: "")
         status.textColor = .white; status.textAlignment = .center; status.numberOfLines = 0
         addSubview(status)
@@ -1579,63 +1600,76 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         work.async {
             guard !self.configured, !self.stopped else { return }
             self.configured = true
-            guard AVCaptureMultiCamSession.isMultiCamSupported, let devices = DualDevices.discover() else {
-                self.fail("当前镜头组合不支持同时取景"); return
+            let pairs = AVCaptureMultiCamSession.isMultiCamSupported ? DualDevices.discover() : []
+            guard !pairs.isEmpty else { self.fail("当前镜头组合不支持同时取景"); return }
+            var reason = "无法连接前后摄像头"
+            for pair in pairs {
+                guard self.connect(pair) else { continue }
+                // Pressure cost is a prediction, hardware cost is a hard limit.
+                if self.session.hardwareCost > 1 || self.session.systemPressureCost > 1 {
+                    self.session.beginConfiguration()
+                    for case let input as AVCaptureDeviceInput in self.session.inputs {
+                        if !DualDevices.configure(input, width: 1280, fps: 24) {
+                            _ = DualDevices.configure(input, width: 1280, fps: 30)
+                        }
+                    }
+                    self.session.commitConfiguration()
+                }
+                guard self.session.hardwareCost <= 1 else { reason = "双摄超出设备负载"; continue }
+                self.session.startRunning()
+                guard self.session.isRunning else { reason = "双摄启动失败"; continue }
+                DispatchQueue.main.async { self.setNeedsLayout() }
+                self.monitorFrames(pair)
+                return
             }
-            self.session.beginConfiguration()
-            var valid = true
-            var inputs: [AVCaptureDeviceInput] = []
-            for (device, preview) in [(devices.rear, self.rear), (devices.front, self.front)] {
-                let position = device.position
-                guard let input = try? AVCaptureDeviceInput(device: device),
-                      self.session.canAddInput(input) else { valid = false; break }
-                inputs.append(input)
-                self.session.addInputWithNoConnections(input)
-                guard DualDevices.configure(input, width: 1920, fps: 30) else { valid = false; break }
-                preview.setSessionWithNoConnection(self.session)
-                guard let port = input.ports(for: .video, sourceDeviceType: device.deviceType, sourceDevicePosition: position).first else { valid = false; break }
-                let connection = AVCaptureConnection(inputPort: port, videoPreviewLayer: preview)
-                guard self.session.canAddConnection(connection) else { valid = false; break }
-                self.session.addConnection(connection)
-                if connection.isVideoOrientationSupported { connection.videoOrientation = .portrait }
-                let dataOutput = position == .back ? self.rearOutput : self.frontOutput
-                dataOutput.alwaysDiscardsLateVideoFrames = true
-                dataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-                guard self.session.canAddOutput(dataOutput) else { valid = false; break }
-                self.session.addOutputWithNoConnections(dataOutput)
-                let dataConnection = AVCaptureConnection(inputPorts: [port], output: dataOutput)
-                guard self.session.canAddConnection(dataConnection) else { valid = false; break }
-                self.session.addConnection(dataConnection)
-                if dataConnection.isVideoOrientationSupported { dataConnection.videoOrientation = .portrait }
-                if position == .front && dataConnection.isVideoMirroringSupported { dataConnection.automaticallyAdjustsVideoMirroring = false; dataConnection.isVideoMirrored = true }
-                dataOutput.setSampleBufferDelegate(self, queue: self.work)
-                if position == .front && connection.isVideoMirroringSupported { connection.automaticallyAdjustsVideoMirroring = false; connection.isVideoMirrored = true }
-            }
-            self.session.commitConfiguration()
-            guard valid else { self.fail("无法连接前后摄像头"); return }
-            if self.session.hardwareCost > 1 || self.session.systemPressureCost > 1 {
-                self.session.beginConfiguration()
-                valid = inputs.allSatisfy { DualDevices.configure($0, width: 1280, fps: 24) ||
-                                           DualDevices.configure($0, width: 1280, fps: 30) }
-                self.session.commitConfiguration()
-            }
-            guard valid, self.session.hardwareCost <= 1, self.session.systemPressureCost <= 1 else {
-                self.fail("双摄超出设备负载"); return
-            }
-            self.session.startRunning()
-            guard self.session.isRunning else { self.fail("双摄启动失败"); return }
-            DispatchQueue.main.async { self.setNeedsLayout() }
-            self.monitorFrames()
+            self.fail(reason)
         }
     }
 
-    private func monitorFrames() {
+    private func connect(_ pair: DualDevices) -> Bool {
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        for output in session.outputs { session.removeOutput(output) }
+        for input in session.inputs { session.removeInput(input) }
+        for device in [pair.rear, pair.front] {
+            guard let input = try? AVCaptureDeviceInput(device: device),
+                  session.canAddInput(input) else { return false }
+            session.addInputWithNoConnections(input)
+            guard DualDevices.configure(input, width: 1920, fps: 30) ||
+                  DualDevices.configure(input, width: 1280, fps: 24),
+                  let port = input.ports.first(where: { $0.mediaType == .video }) else { return false }
+            let output = device.position == .back ? rearOutput : frontOutput
+            output.alwaysDiscardsLateVideoFrames = true
+            output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+            guard session.canAddOutput(output) else { return false }
+            session.addOutputWithNoConnections(output)
+            let connection = AVCaptureConnection(inputPorts: [port], output: output)
+            guard session.canAddConnection(connection) else { return false }
+            session.addConnection(connection)
+            if connection.isVideoOrientationSupported { connection.videoOrientation = .portrait }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = device.position == .front
+            }
+            output.setSampleBufferDelegate(self, queue: work)
+        }
+        return true
+    }
+
+    private func monitorFrames(_ pair: DualDevices) {
         let timer = DispatchSource.makeTimerSource(queue: work)
         timer.schedule(deadline: .now() + 5, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped, !self.failed else { return }
-            if !self.streaming || CACurrentMediaTime() - min(self.rearTime, self.frontTime) > 3 {
-                self.fail("双摄画面中断")
+            let critical = [pair.rear, pair.front].contains {
+                let level = $0.systemPressureState.level
+                return level == .critical || level == .shutdown
+            }
+            if critical || ProcessInfo.processInfo.thermalState == .critical {
+                self.fail("温度或系统负载过高，已退出双摄")
+            } else if !self.streaming || CACurrentMediaTime() - min(self.rearTime, self.frontTime) > 3 {
+                self.fail(self.rearTime < self.frontTime ? "后置摄像头画面中断" :
+                          self.frontTime < self.rearTime ? "前置摄像头画面中断" : "双摄画面中断")
             }
         }
         watchdog = timer
@@ -2136,7 +2170,7 @@ struct CameraScreen: View {
     }
 
     private func toggleDual() {
-        guard !dualChanging, !camera.busy, !camera.recording, !dualCapture.recording, !dualCapture.busy else { return }
+        guard !dualChanging, !camera.switching, !camera.busy, !camera.recording, !dualCapture.recording, !dualCapture.busy else { return }
         if dual { leaveDual() }
         else {
             dualChanging = true
@@ -2232,6 +2266,9 @@ struct CameraScreen: View {
     }
 
     @ViewBuilder private var captureStatus: some View {
+                if dualChanging {
+                    ProgressView("正在切换摄像头…").tint(.white).padding(12).modifier(FloatingSurface())
+                }
                 if camera.locked && !dual {
                     Button("AE/AF 锁定 · 解除") { camera.resetPro() }.modifier(CameraButton())
                 } else if !camera.manualExposure && camera.exposureBias != 0 && !dual {
@@ -2243,7 +2280,7 @@ struct CameraScreen: View {
                         if camera.message.contains("允许") || camera.message.contains("麦克风") || camera.message.contains("权限") {
                             Button("设置") { if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) } }
                         }
-                        if !camera.ready && !dual { Button("重试") { camera.start() } }
+                        if !camera.ready && !dual && !dualChanging { Button("重试") { camera.start() } }
                         Button { camera.message = "" } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }.accessibilityLabel("关闭提示")
                     }.padding(.leading,12).modifier(FloatingSurface())
                 }

@@ -196,3 +196,7 @@
 "开启双摄预览" = "Enable dual capture";
 "关闭双摄预览" = "Close dual capture";
 "双摄" = "Dual";
+"正在切换摄像头…" = "Switching cameras…";
+"后置摄像头画面中断" = "Rear camera stream interrupted";
+"前置摄像头画面中断" = "Front camera stream interrupted";
+"温度或系统负载过高，已退出双摄" = "Dual capture stopped due to heat or system pressure";
