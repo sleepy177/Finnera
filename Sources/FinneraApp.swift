@@ -72,6 +72,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     private var strength: Double = 1
     private var tone: Double = 0
     private var chroma: Double = 0
+    private var captureRatio: CGFloat?
+    @Published var unsaved = false
+    @Published var front = false
+    @Published var switching = false
     @Published var original: Data?
     @Published var flash = false
     @Published var flashAvailable = false
@@ -199,12 +203,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
         }
     }
     func stop() { queue.async { self.session.stopRunning(); DispatchQueue.main.async { self.ready = false } } }
-    func capture(_ look: Look, strength: Double, tone: Double, chroma: Double) {
-        guard ready, !busy else { return }
+    func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) {
+        guard ready, !busy, !switching else { return }
+        guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
         busy = true; message = ""
         let useFlash = flash
         queue.async {
-            self.look = look; self.strength = strength; self.tone = tone; self.chroma = chroma
+            self.look = look; self.strength = strength; self.tone = tone; self.chroma = chroma; self.captureRatio = ratio
             let settings = AVCapturePhotoSettings()
             if useFlash && self.output.supportedFlashModes.contains(.on) { settings.flashMode = .on }
             self.output.capturePhoto(with: settings, delegate: self)
@@ -212,11 +217,47 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     }
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let original = photo.fileDataRepresentation()
-        let data = original.flatMap { look.render($0, strength: strength, tone: tone, chroma: chroma) }
+        let data = original.flatMap { look.render($0, strength: strength, tone: tone, chroma: chroma) }.flatMap { data -> Data? in
+            guard let ratio = captureRatio else { return data }
+            guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
+            let e = image.extent
+            let target = e.width > e.height ? 1 / ratio : ratio
+            let w = min(e.width, e.height * target), h = min(e.height, e.width / target)
+            return Look.context.jpegRepresentation(of: image.cropped(to: CGRect(x: e.midX - w/2, y: e.midY - h/2, width: w, height: h)), colorSpace: CGColorSpaceCreateDeviceRGB())
+        }
         DispatchQueue.main.async {
             self.busy = false
-            if let data = data, error == nil { self.photo = data; self.original = original }
+            if let data = data, error == nil { self.photo = data; self.original = original; self.unsaved = true }
             else { self.message = error?.localizedDescription ?? "照片处理失败" }
+        }
+    }
+    func discard() { guard !busy else { return }; unsaved = false; photo = nil; original = nil; message = "" }
+    func flip() {
+        guard ready, !busy, !switching else { return }
+        switching = true
+        let next: AVCaptureDevice.Position = front ? .back : .front
+        queue.async {
+            defer { DispatchQueue.main.async { self.switching = false } }
+            guard let old = self.input,
+                  let d = (next == .back ? [AVCaptureDevice.DeviceType.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera] : [.builtInWideAngleCamera]).compactMap({ AVCaptureDevice.default($0, for: .video, position: next) }).first,
+                  let new = try? AVCaptureDeviceInput(device: d) else { return }
+            self.session.beginConfiguration()
+            self.session.removeInput(old)
+            guard self.session.canAddInput(new) else {
+                if self.session.canAddInput(old) { self.session.addInput(old) }
+                self.session.commitConfiguration()
+                return
+            }
+            self.session.addInput(new); self.input = new
+            self.session.commitConfiguration()
+            self.configureZoom(d); self.configurePro(d)
+            DispatchQueue.main.async { self.front = next == .front; self.flash = false; self.manualExposure = false }
+        }
+    }
+    func focusAt(_ point: CGPoint) {
+        adjustDevice { d in
+            if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }
+            if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) && !self.manualExposure { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure }
         }
     }
     func save() {
@@ -232,7 +273,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
                 DispatchQueue.main.async {
                     self.busy = false
                     self.message = success ? "已保存到相册" : (error?.localizedDescription ?? "保存失败")
-                    if success { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+                    if success { self.unsaved = false; UINotificationFeedbackGenerator().notificationOccurred(.success) }
                 }
             }
         }
@@ -245,10 +286,21 @@ final class PreviewView: UIView {
 }
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
+    let onFocus: (CGPoint) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(onFocus) }
+    final class Coordinator: NSObject {
+        var action: (CGPoint) -> Void
+        init(_ action: @escaping (CGPoint) -> Void) { self.action = action }
+        @objc func tap(_ gesture: UITapGestureRecognizer) {
+            guard let v = gesture.view as? PreviewView else { return }
+            action(v.preview.captureDevicePointConverted(fromLayerPoint: gesture.location(in: v)))
+        }
+    }
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
         view.preview.session = session
         view.preview.videoGravity = .resizeAspectFill
+        view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:))))
         return view
     }
     func updateUIView(_ view: PreviewView, context: Context) {}
@@ -285,12 +337,14 @@ struct CameraScreen: View {
     @State private var showTutorial = false
     @State private var tutorialPage = 0
     @State private var showPro = false
+    @State private var showPhoto = false
+    @State private var confirmDiscard = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var motion: Animation { reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.86) }
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            CameraPreview(session: camera.session).ignoresSafeArea()
+            CameraPreview(session: camera.session, onFocus: camera.focusAt).ignoresSafeArea()
                 .gesture(MagnificationGesture().onChanged { value in
                     if pinchStart == nil { pinchStart = camera.zoom }
                     camera.setZoom((pinchStart ?? 1) * value, animated: false)
@@ -453,16 +507,35 @@ struct CameraScreen: View {
                 }.padding(4) }
                 HStack {
                     if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
-                        Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { withAnimation(motion) { showOriginal.toggle() } }.accessibilityLabel("切换原图对比")
+                        Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
                     } else { Color.clear.frame(width: 44, height: 44) }
                     Spacer()
-                    Button { camera.capture(look, strength: strength, tone: tone, chroma: chroma) } label: {
+                    Button { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: bodyStyle == .modern ? nil : bodyStyle.ratio) } label: {
                         Circle().fill(bodyStyle.accent).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
                     }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy).accessibilityLabel("拍照")
                     Spacer()
-                    Color.clear.frame(width: 44, height: 44)
+                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching).accessibilityLabel("切换摄像头")
                 }.padding(12).modifier(FloatingSurface())
             }.padding(.horizontal, 12).padding(.bottom, 12)
+        }.sheet(isPresented: $showPhoto) {
+            VStack {
+                HStack {
+                    Button("关闭") { showPhoto = false }
+                    Spacer()
+                    Button(showOriginal ? "查看成片" : "查看原图") { withAnimation(motion) { showOriginal.toggle() } }
+                }.padding()
+                if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: .infinity)
+                }
+                HStack {
+                    Button("删除", role: .destructive) { confirmDiscard = true }
+                    Spacer()
+                    Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
+                }.padding()
+            }.confirmationDialog("放弃这张照片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("删除照片", role: .destructive) { camera.discard(); showPhoto = false }
+                Button("取消", role: .cancel) {}
+            }
         }.sheet(isPresented: $showBodies) {
             ScrollView {
                 VStack(spacing: 12) {
