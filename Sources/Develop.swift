@@ -64,7 +64,7 @@ struct DevelopView: View {
     }
     private func adjustment(_ name: String, _ value: Binding<Double>, _ range: ClosedRange<Double>) -> some View {
         HStack {
-            Text(name).frame(minWidth: 64, alignment: .leading)
+            Text(LocalizedStringKey(name)).frame(minWidth: 64, alignment: .leading)
             Slider(value: value, in: range, onEditingChanged: { active in
                 if active { before = recipe } else if let old = before { remember(old); before = nil }
             }).accessibilityLabel(name)
@@ -75,9 +75,9 @@ struct DevelopView: View {
     private var controls: some View {
         VStack {
             HStack {
-                Menu(recipe.look.rawValue) {
+                Menu(LocalizedStringKey(recipe.look.rawValue)) {
                     ForEach(Look.allCases, id: \.self) { look in
-                        Button(look.rawValue) { let old = recipe; recipe.look = look; remember(old) }
+                        Button(LocalizedStringKey(look.rawValue)) { let old = recipe; recipe.look = look; remember(old) }
                     }
                 }
                 Spacer()

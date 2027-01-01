@@ -364,8 +364,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if enabled && self.output.isLivePhotoCaptureEnabled { self.output.isLivePhotoCaptureEnabled = false }
             self.session.sessionPreset = preset
             if #available(iOS 16, *), self.session.outputs.contains(self.videoOutput) {
-                self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
-                self.videoOutput.deliversPreviewSizedOutputBuffers = false
+                self.videoOutput.automaticallyConfiguresOutputBufferDimensions = !enabled
+                if enabled { self.videoOutput.deliversPreviewSizedOutputBuffers = false }
             }
             self.session.commitConfiguration()
             self.refreshLiveSupport()
@@ -581,7 +581,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     private func configurePreviewConnection() {
         guard let c = videoOutput.connection(with: .video) else { return }
-        if c.isVideoOrientationSupported { c.videoOrientation = .portrait }
+        if c.isVideoOrientationSupported { c.videoOrientation = legacyOrientation }
         if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = input?.device.position == .front }
     }
     private var input: AVCaptureDeviceInput?
@@ -639,7 +639,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var unsaved = false
     @Published var front = false
     @Published var activeDevice: AVCaptureDevice?
-    private var captureAngle: CGFloat = 0
+    private var captureAngle: CGFloat = 90
     func updateCaptureAngle(_ angle: CGFloat) { queue.async { self.captureAngle = angle } }
     private var legacyOrientation: AVCaptureVideoOrientation = .portrait
     func updatePreviewAngle(_ angle: CGFloat) { queue.async {
@@ -652,6 +652,19 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var switching = false
     @Published var original: Data?
     @Published var flash = false
+    @Published private(set) var torch = false
+    func setTorch(_ enabled: Bool) {
+        adjustDevice { device in
+            guard device.hasTorch else { return }
+            let mode: AVCaptureDevice.TorchMode = enabled ? .on : .off
+            guard device.isTorchModeSupported(mode), !enabled || device.isTorchAvailable else {
+                DispatchQueue.main.async { self.message = "当前镜头暂时无法补光" }
+                return
+            }
+            device.torchMode = mode
+            DispatchQueue.main.async { self.torch = enabled }
+        }
+    }
     @Published var flashAvailable = false
     @Published var zoom: CGFloat = 1
     @Published var minZoom: CGFloat = 1
@@ -780,6 +793,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         lifecycleObservers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
             let heat = ProcessInfo.processInfo.thermalState
             if heat == .serious || heat == .critical {
+                self?.setTorch(false)
                 self?.message = "设备温度较高，已降低预览负载"
                 if heat == .critical { self?.stopStream() }
             }
@@ -894,7 +908,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
     }
-    func stop(completion: (() -> Void)? = nil) { cancelDevelopment(); ready = false; queue.async { self.wantsRunning = false; self.stopStream(); if self.movieOutput.isRecording { self.movieOutput.stopRecording() }; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
+    func stop(completion: (() -> Void)? = nil) { cancelDevelopment(); setTorch(false); ready = false; queue.async { self.wantsRunning = false; self.stopStream(); if self.movieOutput.isRecording { self.movieOutput.stopRecording() }; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
     private var remaining = 0
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?, series: Int = 0) {
         guard ready, !busy, !switching, !recording else { return }
@@ -1030,6 +1044,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func flip() {
         guard ready, !busy, !switching, !recording else { return }
         switching = true
+        setTorch(false)
         let next: AVCaptureDevice.Position = front ? .back : .front
         queue.async {
             defer { DispatchQueue.main.async { self.switching = false } }
@@ -1225,11 +1240,15 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ view: PreviewView, context: Context) {
         context.coordinator.camera = controls
         context.coordinator.switchMode = switchMode
-        if #unavailable(iOS 17.0), let orientation = view.window?.windowScene?.interfaceOrientation,
+        if #unavailable(iOS 17.0), let orientation = view.window?.windowScene?.interfaceOrientation, orientation != .unknown,
            let c = view.preview.connection, c.isVideoOrientationSupported {
             let angle: CGFloat = orientation == .landscapeLeft ? 180 : orientation == .landscapeRight ? 0 : orientation == .portraitUpsideDown ? 270 : 90
-            c.videoOrientation = AVCaptureVideoOrientation(rawValue: orientation.rawValue) ?? .portrait
-            onPreviewRotation(angle)
+            let desired = AVCaptureVideoOrientation(rawValue: orientation.rawValue) ?? .portrait
+            if c.videoOrientation != desired || context.coordinator.monitoredDevice !== device {
+                context.coordinator.monitoredDevice = device
+                c.videoOrientation = desired
+                onPreviewRotation(angle)
+            }
         }
         if #available(iOS 17.0, *), let device = device, context.coordinator.monitoredDevice !== device {
             let c = context.coordinator
@@ -1691,7 +1710,7 @@ struct CameraScreen: View {
     private func captureDock(vertical: Bool) -> some View {
         AnyCameraStack(vertical: vertical) {
             if let image = camera.thumbnail {
-                        Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { if !camera.recording && !dualCapture.recording && !camera.busy { showPhoto = true } }.accessibilityLabel("查看照片")
+                        Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { if !camera.recording && !dualCapture.recording && !camera.busy { cancelCountdown(); showPhoto = true } }.accessibilityLabel("查看照片")
                             .modifier(PhotoOrigin(space: origin))
                     } else {
                         Button { showLibrary = true } label: { Image(systemName: "photo.on.rectangle").frame(width: 44, height: 44) }
@@ -1720,12 +1739,12 @@ struct CameraScreen: View {
                     Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
                         Button {
-                            withAnimation(motion) { bodyStyle = item; look = item.look }
+                            withAnimation(motion) { camera.liveEnabled = false; bodyStyle = item; look = item.look }
                             showBodies = false
                         } label: {
                             HStack(spacing: 16) {
                                 Image(systemName: "camera.fill").font(.system(size: 32)).foregroundColor(item.accent).frame(width: 64, height: 64).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                                VStack(alignment: .leading) { Text(item.rawValue).font(.headline.monospaced()); Text(item.title).font(.subheadline) }
+                                VStack(alignment: .leading) { Text(LocalizedStringKey(item.rawValue)).font(.headline.monospaced()); Text(LocalizedStringKey(item.title)).font(.subheadline) }
                                 Spacer()
                                 if bodyStyle == item { Image(systemName: "checkmark.circle.fill") }
                             }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
@@ -1795,7 +1814,7 @@ struct CameraScreen: View {
               !dualCapture.busy, !dualCapture.recording, !dualChanging, dual || camera.movieAvailable else { return }
         cancelCountdown()
         withAnimation(motion) { videoMode = video; showPalette = false }
-        if video { camera.liveEnabled = false }
+        if video { camera.liveEnabled = false } else { camera.setTorch(false) }
         if !dual { camera.setVideoMode(video, quality: camera.videoQuality) }
         Feedback.selection()
     }
@@ -1805,7 +1824,7 @@ struct CameraScreen: View {
                             Button {
                                 changeMode(video)
                             } label: {
-                                Text(video ? "录像" : "照片").font(.subheadline.weight(videoMode == video ? .semibold : .regular)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 44, minHeight: 44)
+                                Text(LocalizedStringKey(video ? "录像" : "照片")).font(.subheadline.weight(videoMode == video ? .semibold : .regular)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 44, minHeight: 44)
                             }.buttonStyle(.plain).accessibilityAddTraits(videoMode == video ? .isSelected : [])
                         }
                     }.disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
@@ -1814,7 +1833,7 @@ struct CameraScreen: View {
     private var lookPalette: some View {
                 VStack(spacing: 6) {
                     HStack {
-                        Text(look.rawValue).font(.subheadline.weight(.semibold))
+                        Text(LocalizedStringKey(look.rawValue)).font(.subheadline.weight(.semibold))
                         Spacer()
                         Button { withAnimation(motion) { showColorFineTune.toggle() } } label: { Image(systemName:"slider.horizontal.3").frame(minWidth:44,minHeight:44) }.accessibilityLabel("精细调色")
                         Button { withAnimation(motion) { showPalette = false; showColorFineTune = false } } label: { Image(systemName:"xmark").frame(minWidth:44,minHeight:44) }.accessibilityLabel("收起摄影风格")
@@ -1823,7 +1842,7 @@ struct CameraScreen: View {
                         HStack(spacing: 8) {
                             ForEach(["全部", "收藏", "胶片", "数码", "人像", "电影", "风景"], id: \.self) { category in
                                 Button { withAnimation(motion) { lookCategory = category } } label: {
-                                    Text(category).font(.caption.weight(lookCategory == category ? .semibold : .regular))
+                                    Text(LocalizedStringKey(category)).font(.caption.weight(lookCategory == category ? .semibold : .regular))
                                         .padding(.horizontal, 10).frame(minHeight: 44)
                                         .background(lookCategory == category ? Color.white.opacity(0.18) : Color.clear, in: Capsule())
                                 }.buttonStyle(.plain)
@@ -1836,7 +1855,7 @@ struct CameraScreen: View {
                             ForEach(visibleLooks, id: \.self) { item in
                                 Button { withAnimation(motion) { look = item } } label: {
                                     HStack(spacing: 5) {
-                                        Text(item.rawValue).font(.subheadline.weight(look == item ? .bold : .regular))
+                                        Text(LocalizedStringKey(item.rawValue)).font(.subheadline.weight(look == item ? .bold : .regular))
                                         if favoriteSet.contains(item.rawValue) { Image(systemName: "star.fill").font(.caption2) }
                                     }.frame(minHeight: 44)
                                 }.modifier(CameraButton())
@@ -1898,9 +1917,9 @@ struct CameraScreen: View {
 
     private var topControls: some View {
                 ScrollView(.horizontal, showsIndicators: false) { HStack {
-                    Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
+                    Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机").disabled(camera.recording || dualCapture.recording || camera.busy || dualChanging)
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
-                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(look.rawValue).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dualChanging || (!dual && !camera.dataVideo) || camera.liveEnabled)
+                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(LocalizedStringKey(look.rawValue)).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dualChanging || (!dual && !camera.dataVideo) || camera.liveEnabled)
                     Menu {
                         if !videoMode && !dual {
                             if !camera.liveEnabled && camera.stack == .single {
@@ -1908,7 +1927,7 @@ struct CameraScreen: View {
                             }
                             if camera.canBracket && !camera.liveEnabled {
                                 Picker("多帧拍摄", selection: $camera.stack) {
-                                    ForEach(CaptureStack.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                                    ForEach(CaptureStack.allCases, id: \.self) { mode in Text(LocalizedStringKey(mode.rawValue)).tag(mode) }
                                 }
                             }
                             Menu("定时拍摄") { ForEach([0, 3, 10], id: \.self) { seconds in Button { timerSeconds = seconds } label: { if timerSeconds == seconds { Label(seconds == 0 ? "关闭" : "\(seconds) 秒", systemImage: "checkmark") } else { Text(seconds == 0 ? "关闭" : "\(seconds) 秒") } } } }.disabled(countdown > 0)
@@ -1938,7 +1957,7 @@ struct CameraScreen: View {
                         if dual { Toggle("双摄并排", isOn: $splitDual) }
                         Button("相册") { showLibrary = true }.disabled(dual)
                         Button("影像手账") { showJournalLibrary = true }
-                        Toggle("记录拍摄位置", isOn: $locationEnabled).onChange(of:locationEnabled) { camera.captureLocation.enable($0) }
+                        Toggle("记录拍摄位置", isOn: $locationEnabled)
                     Toggle("构图网格", isOn: $grid)
                         Toggle("水平仪", isOn: $showLevel)
                         Toggle("亮度直方图", isOn: $showHistogram)
@@ -1946,13 +1965,19 @@ struct CameraScreen: View {
                         Toggle("触觉反馈", isOn: $haptics)
                     Toggle("风格快门音效", isOn: $shutterEffects)
                     } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
-                    if camera.pendingMovie != nil { Button { reviewMovie = true } label: { Label("查看录像", systemImage: "play.rectangle") }.modifier(CameraButton()).disabled(camera.busy) }
+                    if camera.pendingMovie != nil { Button { reviewMovie = true } label: { Label("查看录像", systemImage: "play.rectangle") }.modifier(CameraButton()).disabled(camera.busy || dualCapture.busy) }
                     if camera.liveAvailable && !dual && !videoMode {
                         Button { camera.liveEnabled.toggle(); if camera.liveEnabled { burst = false; camera.stack = .single; showPalette = false; look = .natural; tone = 0; chroma = 0; selectedRatio = nil } } label: { Image(systemName: camera.liveEnabled ? "livephoto" : "livephoto.slash").foregroundColor(camera.liveEnabled ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("实况照片").disabled(camera.busy || camera.switching)
                     }
                     if camera.recording && camera.dataVideo {
                         Button { camera.pauseMovie() } label: { Image(systemName: camera.paused ? "play.fill" : "pause.fill") }
                             .modifier(CameraButton()).accessibilityLabel(camera.paused ? "继续录像" : "暂停录像")
+                    }
+                    if videoMode && !dual && camera.activeDevice?.hasTorch == true {
+                        Button { camera.setTorch(!camera.torch) } label: {
+                            Image(systemName: camera.torch ? "flashlight.on.fill" : "flashlight.off.fill")
+                                .foregroundColor(camera.torch ? .yellow : .white)
+                        }.modifier(CameraButton()).accessibilityLabel("补光灯")
                     }
                     if camera.flashAvailable && !videoMode && !dual && camera.stack == .single {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
@@ -1981,7 +2006,7 @@ struct CameraScreen: View {
                 }
                 if !camera.message.isEmpty {
                     HStack {
-                        Text(camera.message).font(.subheadline)
+                        Text(LocalizedStringKey(camera.message)).font(.subheadline)
                         if camera.message.contains("允许") || camera.message.contains("麦克风") || camera.message.contains("权限") {
                             Button("设置") { if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) } }
                         }
@@ -2117,11 +2142,13 @@ struct CameraScreen: View {
     }
     private var monitoredCamera: some View {
         presentedCamera
-            .onChange(of: showLibrary) { visible in
+            .onChange(of: showLibrary || showJournalLibrary || reviewMovie) { visible in
+                guard !dual else { return }
                 cancelCountdown()
                 if visible { camera.stop() }
                 else if scenePhase == .active && !dual { camera.start() }
             }
+            .onChange(of: locationEnabled) { camera.captureLocation.enable($0) }
             .onChange(of: animatePrint) { if !$0 { camera.cancelDevelopment() } }
             .onChange(of: videoMode) { _ in camera.cancelDevelopment() }
             .onChange(of: showHistogram) { camera.setHistogramEnabled($0) }
@@ -2161,7 +2188,7 @@ struct CameraScreen: View {
                 if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
                 else if phase == .active {
                     if showLevel { level.start() }
-                    if tutorialDone && !showTutorial && !showLibrary && !dual && !dualChanging { camera.start() }
+                    if tutorialDone && !showTutorial && !showLibrary && !showJournalLibrary && !reviewMovie && !dual && !dualChanging { camera.start() }
                 }
             }
     }
@@ -2272,8 +2299,8 @@ private struct FinneraTutorial: View {
                     ScrollView {
                         VStack(spacing:20) {
                             Image(systemName:icons[index]).font(.system(size:52,weight:.light)).frame(height:72)
-                            Text(titles[index]).font(.title.bold()).multilineTextAlignment(.center)
-                            Text(details[index]).font(.body).multilineTextAlignment(.center).foregroundColor(.secondary)
+                            Text(LocalizedStringKey(titles[index])).font(.title.bold()).multilineTextAlignment(.center)
+                            Text(LocalizedStringKey(details[index])).font(.body).multilineTextAlignment(.center).foregroundColor(.secondary)
                             demo(index)
                         }.frame(maxWidth:440).padding(16).frame(maxWidth:.infinity)
                     }.modifier(SoftCameraEdges()).tag(index)

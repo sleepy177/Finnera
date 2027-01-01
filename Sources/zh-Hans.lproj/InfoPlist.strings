@@ -1,0 +1,5 @@
+"NSCameraUsageDescription" = "拍摄照片与视频";
+"NSLocationWhenInUseUsageDescription" = "经你允许，在拍摄照片时记录拍摄地点";
+"NSMicrophoneUsageDescription" = "为录像录制声音";
+"NSPhotoLibraryAddUsageDescription" = "保存照片与视频";
+"NSPhotoLibraryUsageDescription" = "浏览、收藏和管理你授权的照片与视频";

@@ -1,0 +1,5 @@
+"NSCameraUsageDescription" = "Take photos and record videos.";
+"NSPhotoLibraryUsageDescription" = "Browse, favorite and manage photos and videos you allow.";
+"NSMicrophoneUsageDescription" = "Record audio for videos and Live Photos.";
+"NSPhotoLibraryAddUsageDescription" = "Save your photos and videos.";
+"NSLocationWhenInUseUsageDescription" = "Include your location in photos when enabled.";

@@ -29,6 +29,9 @@ with zipfile.ZipFile(path) as archive:
     binary = read(info['CFBundleExecutable'])
     assert struct.unpack_from('<II', binary) == (0xfeedfacf, 0x0100000c)
     assert root + '_CodeSignature/CodeResources' not in archive.namelist()
+    for lang in ['en', 'zh-Hans']:
+        for table in ['Localizable', 'InfoPlist']:
+            read(f'{lang}.lproj/{table}.strings')
     for name in ['Compact.wav', 'Film.wav', 'Panorama.wav']:
         audio = read(name)
         assert audio == (Path('Sources/Sounds') / name).read_bytes()
