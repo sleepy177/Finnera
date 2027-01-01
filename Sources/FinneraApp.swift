@@ -143,7 +143,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     func acceptDualMovie(_ url: URL) {
         guard pendingMovie == nil else { message = "请先保存上一段录像"; return }
-        do { try FileManager.default.createDirectory(at: Self.movieDraftURL.deletingLastPathComponent(), withIntermediateDirectories: true); try FileManager.default.moveItem(at: url, to: Self.movieDraftURL); pendingMovie = Self.movieDraftURL; message = "双摄录像完成（无声）" } catch { pendingMovie = url; message = error.localizedDescription }
+        do { try FileManager.default.createDirectory(at: Self.movieDraftURL.deletingLastPathComponent(), withIntermediateDirectories: true); try FileManager.default.moveItem(at: url, to: Self.movieDraftURL); pendingMovie = Self.movieDraftURL; message = "双摄录像完成" } catch { pendingMovie = url; message = error.localizedDescription }
     }
     func saveMovie() {
         guard let url = pendingMovie, !busy, !recording else { return }
@@ -430,11 +430,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         busy = true; message = ""
         let useFlash = flash
         let useLive = liveEnabled
+        if useLive && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            busy = false
+            AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async { self.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: ratio) } }; return
+        }
         queue.async {
             guard self.wantsRunning, self.session.isRunning, self.output.connection(with: .video)?.isActive == true else { DispatchQueue.main.async { self.busy = false; self.message = "相机尚未准备就绪" }; return }
             self.look = look; self.strength = strength; self.tone = tone; self.chroma = chroma; self.captureRatio = ratio
             if #available(iOS 17.0, *), let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
             let settings = AVCapturePhotoSettings()
+            if useLive && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && self.audioInput == nil, let mic = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: mic) {
+                self.session.beginConfiguration(); if self.session.canAddInput(input) { self.session.addInput(input); self.audioInput = input }; self.session.commitConfiguration(); self.refreshLiveSupport()
+            }
             self.liveCapture = useLive && self.output.isLivePhotoCaptureEnabled && self.output.isLivePhotoCaptureSupported
             if useLive && !self.liveCapture { DispatchQueue.main.async { self.busy = false; self.message = "当前配置不支持实况照片" }; return }
             self.liveStill = nil; self.liveMovie = nil
@@ -629,6 +636,10 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     var onMovie: ((URL) -> Void)?
     var onError: ((String) -> Void)?
     private let rearOutput = AVCaptureVideoDataOutput(), frontOutput = AVCaptureVideoDataOutput()
+    private let audioOutput = AVCaptureAudioDataOutput()
+    private var audioInput: AVAssetWriterInput?
+    private var audioConnected = false
+    private var sessionStart = CMTime.invalid
     private let ci = CIContext()
     private var rearFrame: CIImage?, frontFrame: CIImage?
     private var composition = CGRect(x: 0.64, y: 0.1, width: 0.32, height: 0.24)
@@ -666,6 +677,9 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     }
     func toggleMovie() {
         bridge?.busy = true
+        if bridge?.recording == false && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async { self.toggleMovie() } }; return
+        }
         work.async {
             if self.writer != nil { self.finishMovie(); return }
             do {
@@ -676,6 +690,13 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
                 input.expectsMediaDataInRealTime = true
                 guard writer.canAdd(input) else { throw NSError(domain: "FinneraDual", code: 1) }
                 writer.add(input)
+                self.audioInput = nil
+                if !self.audioConnected && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized { self.connectAudio() }
+                if self.audioConnected {
+                    let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 96000])
+                    audio.expectsMediaDataInRealTime = true
+                    if writer.canAdd(audio) { writer.add(audio); self.audioInput = audio }
+                }
                 self.adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height), kCVPixelBufferIOSurfacePropertiesKey as String: [:]])
                 guard writer.startWriting() else { throw writer.error ?? NSError(domain: "FinneraDual", code: 2) }
                 self.writer = writer; self.writerInput = input; self.movieURL = url; self.movieSize = size; self.started = false
@@ -686,7 +707,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     private func finishMovie() {
         guard let writer = writer, let url = movieURL else { return }
         let hasFrames = started
-        writerInput?.markAsFinished()
+        writerInput?.markAsFinished(); audioInput?.markAsFinished(); audioInput = nil
         self.writer = nil; writerInput = nil; adaptor = nil; movieURL = nil; started = false
         if !hasFrames { writer.cancelWriting(); try? FileManager.default.removeItem(at: url); DispatchQueue.main.async { self.bridge?.recording = false; self.bridge?.busy = false; self.onError?("录像没有有效画面") }; return }
         writer.finishWriting {
@@ -697,12 +718,15 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        if output === audioOutput {
+            if started, let audio = audioInput, audio.isReadyForMoreMediaData, CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sampleBuffer), sessionStart) >= 0 { _ = audio.append(sampleBuffer) }; return
+        }
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let image = CIImage(cvPixelBuffer: buffer)
         if output === rearOutput { rearFrame = image } else { frontFrame = image; return }
         guard let writer = writer, let input = writerInput, let adaptor = adaptor, input.isReadyForMoreMediaData, let image = composite(size: movieSize) else { return }
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        if !started { writer.startSession(atSourceTime: time); started = true }
+        if !started { writer.startSession(atSourceTime: time); sessionStart = time; started = true }
         guard let pool = adaptor.pixelBufferPool else { return }
         var pixel: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixel) == kCVReturnSuccess, let pixel = pixel else { return }
@@ -794,6 +818,20 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
             self.session.commitConfiguration()
             if valid && self.session.hardwareCost <= 1 && self.session.systemPressureCost <= 1 { self.session.startRunning(); if !self.session.isRunning { self.fail() } else { DispatchQueue.main.async { self.bridge?.ready = true } } } else { self.fail() }
         }
+    }
+    private func connectAudio() {
+        guard !audioConnected, let device = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: device) else { return }
+        session.beginConfiguration()
+        defer { session.commitConfiguration() }
+        guard session.canAddInput(input) else { return }
+        session.addInputWithNoConnections(input)
+        guard session.canAddOutput(audioOutput), let port = input.ports.first(where: { $0.mediaType == .audio }) else { session.removeInput(input); return }
+        session.addOutputWithNoConnections(audioOutput)
+        let connection = AVCaptureConnection(inputPorts: [port], output: audioOutput)
+        guard session.canAddConnection(connection) else { session.removeOutput(audioOutput); session.removeInput(input); return }
+        session.addConnection(connection)
+        audioOutput.setSampleBufferDelegate(self, queue: work)
+        audioConnected = true
     }
     private func fail() { DispatchQueue.main.async { self.status.text = "双摄暂不可用，正在恢复普通相机"; self.onFailure?() } }
     func stop() { bridge?.ready = false; work.async { if self.writer != nil { self.finishMovie() }; if self.session.isRunning { self.session.stopRunning() } } }
