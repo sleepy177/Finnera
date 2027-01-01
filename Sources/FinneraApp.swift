@@ -3,6 +3,7 @@ import PencilKit
 import PhotosUI
 import CoreLocation
 import ImageIO
+import MapKit
 import SwiftUI
 import AVFoundation
 import Photos
@@ -297,6 +298,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var shotDate = Date()
     @Published private(set) var shotLocation: CLLocation?
     var shotProperties: [String:Any] { guard let data = original ?? photo, let source = CGImageSourceCreateWithData(data as CFData,nil) else { return [:] }; return CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] ?? [:] }
+    func removeShotLocation() {
+        shotLocation = nil
+        if unsaved, let data = photo { do { try persistDraft(data,original:original) } catch { message = error.localizedDescription } }
+    }
     var shotModel: String { (shotProperties[kCGImagePropertyTIFFDictionary as String] as? [String:Any])?[kCGImagePropertyTIFFModel as String] as? String ?? UIDevice.current.model }
     private let queue = DispatchQueue(label: "finnera.capture")
     private let output = AVCapturePhotoOutput()
@@ -1538,7 +1543,14 @@ struct CameraScreen: View {
                         if let exif = camera.shotProperties[kCGImagePropertyExifDictionary as String] as? [String:Any] {
                             Text([exif[kCGImagePropertyExifLensModel as String].map{String(describing:$0)},exif[kCGImagePropertyExifFNumber as String].map{"ƒ/"+String(describing:$0)},exif[kCGImagePropertyExifExposureTime as String].map{String(describing:$0)+" s"},exif[kCGImagePropertyExifISOSpeedRatings as String].map{"ISO "+String(describing:$0)}].compactMap{$0}.joined(separator:" · ")).font(.caption)
                         }
-                        if let l = camera.shotLocation { Text(String(format:"%.5f, %.5f",l.coordinate.latitude,l.coordinate.longitude)).font(.caption) }
+                        if let data = camera.photo, let source = CGImageSourceCreateWithData(data as CFData,nil), let props = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] {
+                            Text("\(props[kCGImagePropertyPixelWidth as String] ?? "—") × \(props[kCGImagePropertyPixelHeight as String] ?? "—") · \(ByteCountFormatter.string(fromByteCount:Int64(data.count),countStyle:.file))").font(.caption)
+                        }
+                        if let exif = camera.shotProperties[kCGImagePropertyExifDictionary as String] as? [String:Any], let focal = exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] { Text("等效焦距 \(String(describing:focal)) mm").font(.caption) }
+                        if let l = camera.shotLocation {
+                            PhotoLocationCard(location:l)
+                            if camera.unsaved { Button("移除拍摄位置",role:.destructive) { camera.removeShotLocation() } }
+                        }
                         else { Text("无拍摄位置").foregroundColor(.secondary) }
                     }.frame(maxWidth:.infinity,alignment:.leading).padding()
                 }
@@ -1554,7 +1566,7 @@ struct CameraScreen: View {
                 Button("取消", role: .cancel) {}
             }.sheet(isPresented: $showJournal) {
                 if let data = camera.photo, let image = UIImage(data: data) {
-                    JournalEditor(photo: image)
+                    JournalEditor(photo: image, captureDate: camera.shotDate, captureLocation: camera.shotLocation)
                 }
             }
         }.sheet(isPresented: $showBodies) {
@@ -1666,6 +1678,8 @@ private struct JournalCanvas: UIViewRepresentable {
 
 private struct JournalEditor: View {
     let photo: UIImage
+    let captureDate: Date
+    let captureLocation: CLLocation?
     @Environment(\.dismiss) private var dismiss
     @State private var canvas = PKCanvasView()
     @State private var note = ""
@@ -1844,7 +1858,7 @@ private struct JournalEditor: View {
             guard auth == .authorized || auth == .limited else {
                 DispatchQueue.main.async { saving = false; status = "未获得相册保存权限" }; return
             }
-            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAsset(from:result) }) { ok,error in
+            PHPhotoLibrary.shared().performChanges({ let request = PHAssetChangeRequest.creationRequestForAsset(from:result); request.creationDate = captureDate; request.location = captureLocation }) { ok,error in
                 DispatchQueue.main.async { saving = false; status = ok ? "手账已保存，原照片保留" : (error?.localizedDescription ?? "保存失败") }
             }
         }
@@ -1872,6 +1886,26 @@ private struct JournalPicker: UIViewControllerRepresentable {
                 }
             }
             group.notify(queue:.main) { self.completion(images.keys.sorted().compactMap{images[$0]}) }
+        }
+    }
+}
+
+private struct PhotoLocationCard: View {
+    let location: CLLocation
+    @State private var region = MKCoordinateRegion()
+    @State private var place = ""
+    private struct Pin: Identifiable { let id = UUID(); let coordinate: CLLocationCoordinate2D }
+    var body: some View {
+        VStack(alignment:.leading,spacing:6) {
+            Map(coordinateRegion:$region,interactionModes:[.pan,.zoom],annotationItems:[Pin(coordinate:location.coordinate)]) { pin in MapMarker(coordinate:pin.coordinate) }
+                .frame(height:140).clipShape(RoundedRectangle(cornerRadius:16))
+            Text(place.isEmpty ? String(format:"%.5f, %.5f",location.coordinate.latitude,location.coordinate.longitude) : place).font(.caption)
+        }.task(id: "\(location.coordinate.latitude),\(location.coordinate.longitude)") {
+            region = MKCoordinateRegion(center:location.coordinate,span:MKCoordinateSpan(latitudeDelta:0.012,longitudeDelta:0.012))
+            place = ""
+            if let marks = try? await CLGeocoder().reverseGeocodeLocation(location), let mark = marks.first {
+                place = [mark.name,mark.locality,mark.administrativeArea,mark.country].compactMap{$0}.joined(separator:" · ")
+            }
         }
     }
 }
