@@ -49,6 +49,7 @@ enum Look: String, CaseIterable {
         if self == .film || self == .negative {
             // Display-referred approximation; not a measured negative-to-scan transform.
             result = FilmResponse.apply(result, vivid: self == .negative, amount: amount)
+            result = FilmResponse.optical(result, amount: amount, vivid: self == .negative)
         }
         if self == .ccd {
             let response = CIFilter.toneCurve()
@@ -129,19 +130,30 @@ enum FilmResponse {
         let n = 33
         var values = [Float]()
         values.reserveCapacity(n*n*n*4)
-        func response(_ x: Float, _ gamma: Float) -> Float {
-            let h = log10(max(x, 0.0001) / 0.18)
-            let toe: Float = vivid ? -1.65 : -1.9
-            let shoulder: Float = vivid ? 0.95 : 1.15
-            func softplus(_ v: Float) -> Float { log1p(exp(min(v, 30))) }
-            let density = (softplus((h-toe)*4) - softplus((h-shoulder)*4)) / 4
-            let d0 = (softplus((-4-toe)*4) - softplus((-4-shoulder)*4)) / 4
-            let d1 = (softplus((log10(1/0.18)-toe)*4) - softplus((log10(1/0.18)-shoulder)*4)) / 4
-            return pow(max(0, min(1, (density-d0)/max(0.001,d1-d0))), gamma)
+        // E-4050 approximate graph endpoints; interior shape and scan transform are modeled.
+        let base: [Float] = [0.22, 0.65, 0.85]
+        let maximum: [Float] = [2.00, 2.45, 3.05]
+        func density(_ exposure: Float, _ channel: Int) -> Float {
+            let toe: Float = vivid ? -3.05 : -3.35
+            let shoulder: Float = vivid ? 0.40 : 0.65
+            func sp(_ x: Float) -> Float { log1p(exp(min(x, 30))) }
+            func shape(_ x: Float) -> Float { (sp((x-toe)*4)-sp((x-shoulder)*4))/4 }
+            let t = max(0, min(1, (shape(exposure)-shape(-3.4))/max(0.001,shape(0.55)-shape(-3.4))))
+            return base[channel]+(maximum[channel]-base[channel])*t
+        }
+        func scan(_ x: Float, _ c: Int) -> Float {
+            let h = log10(max(x,0.00001)/0.18)-1.44
+            let d = density(h,c)-base[c]
+            let black = density(-6,c)-base[c]
+            let white = density(log10(1/0.18)-1.44,c)-base[c]
+            // Beer-Lambert transmittance followed by provisional scanner inversion.
+            let t = pow(10,-d), tb = pow(10,-black), tw = pow(10,-white)
+            let normalized = max(0,min(1,(tb-t)/max(0.0001,tb-tw)))
+            return pow(normalized, vivid ? 1.12 : 1.06)
         }
         for b in 0..<n { for g in 0..<n { for r in 0..<n {
             let rf = Float(r)/Float(n-1), gf = Float(g)/Float(n-1), bf = Float(b)/Float(n-1)
-            values += [response(rf, vivid ? 1.08 : 1.02), response(gf, 1.0), response(bf, vivid ? 0.96 : 1.04), 1]
+            values += [scan(rf,0),scan(gf,1),scan(bf,2),1]
         }}}
         return values.withUnsafeBufferPointer { Data(buffer: $0) }
     }
@@ -153,6 +165,20 @@ enum FilmResponse {
         guard let mapped = filter.outputImage else { return image }
         let weighted = mapped.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(amount))])
         return weighted.composited(over: image).cropped(to: image.extent)
+    }
+    static func optical(_ image: CIImage, amount: Float, vivid: Bool) -> CIImage {
+        let e = image.extent
+        let scale = max(e.width,e.height)/3000
+        // Highlight-only diffusion, deliberately subtle for backed negative stock.
+        let highlights = image.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 0.9,y: 0,z: 0,w: 0),
+            "inputGVector": CIVector(x: 0,y: 0.3,z: 0,w: 0),
+            "inputBVector": CIVector(x: 0,y: 0,z: 0.12,w: 0),
+            "inputBiasVector": CIVector(x: -0.65,y: -0.22,z: -0.09,w: 0)
+        ]).applyingFilter("CIColorClamp").clampedToExtent()
+        let glow = highlights.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(1,8*scale)]).cropped(to:e)
+        let subtle = glow.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x:0,y:0,z:0,w:CGFloat(amount)*0.13)])
+        return subtle.applyingFilter("CIScreenBlendMode",parameters:[kCIInputBackgroundImageKey:image]).cropped(to:e)
     }
 }
 
