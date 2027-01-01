@@ -1861,7 +1861,7 @@ struct CameraScreen: View {
     @AppStorage(Feedback.key) private var haptics = true
     @State private var showHistogram = false
     @State private var selectedRatio: CGFloat? = nil
-    private var effectiveRatio: CGFloat? { (videoMode || camera.liveEnabled) ? nil : (selectedRatio ?? (bodyStyle == .modern ? nil : bodyStyle.ratio)) }
+    private var effectiveRatio: CGFloat? { (videoMode || camera.liveEnabled) ? nil : (selectedRatio ?? bodyStyle.ratio) }
     @AppStorage("finnera.onboarding.completed") private var tutorialDone = false
     @State private var showTutorial = false
     @State private var tutorialPage = 0
@@ -1880,8 +1880,8 @@ struct CameraScreen: View {
     @State private var countdownTask: Task<Void, Never>?
     private func cancelCountdown() { countdownTask?.cancel(); countdownTask = nil; countdown = 0 }
     private func triggerShutter() {
-        guard camera.ready, !camera.busy, !camera.unsaved, !dual, !dualChanging else {
-            if camera.unsaved { camera.message = "请先保存或放弃上一张照片" }; return
+        guard camera.ready, !camera.busy, !camera.switching, !camera.unsaved, !dual, !dualChanging else {
+            camera.message = camera.unsaved ? "请先保存或放弃上一张照片" : "相机尚未就绪，请稍后重试"; return
         }
         if countdown > 0 { cancelCountdown(); return }
         if timerSeconds == 0 { takePhoto(); return }
@@ -1893,7 +1893,7 @@ struct CameraScreen: View {
                 countdown -= 1
             }
             countdownTask = nil
-            if !dual && !dualChanging && scenePhase == .active { takePhoto() }
+            if !dual && !dualChanging && scenePhase == .active && camera.ready && !camera.busy && !camera.switching && !camera.unsaved { takePhoto() }
         }
     }
     private func takePhoto() { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: effectiveRatio, series: burst && !camera.liveEnabled && camera.stack == .single ? 3 : 0) }
@@ -1984,7 +1984,8 @@ struct CameraScreen: View {
                     Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
                         Button {
-                            withAnimation(motion) { camera.liveEnabled = false; bodyStyle = item; look = item.look }
+                            cancelCountdown()
+                            withAnimation(motion) { camera.liveEnabled = false; bodyStyle = item; look = item.look; tone = 0; chroma = 0; strength = 1; selectedRatio = nil; showDial = false; showPro = false; showPalette = false; showColorFineTune = false }
                             showBodies = false
                         } label: {
                             HStack(spacing: 16) {
@@ -2055,10 +2056,11 @@ struct CameraScreen: View {
     }
 
     private func changeMode(_ video: Bool) {
-        guard videoMode != video, !camera.recording, !camera.busy, !camera.switching,
-              !dualCapture.busy, !dualCapture.recording, !dualChanging, dual || camera.movieAvailable else { return }
+        guard videoMode != video else { return }
+        guard !camera.recording, !camera.busy, !camera.switching, !dualCapture.busy, !dualCapture.recording, !dualChanging else { camera.message = "相机正在处理，请稍后切换模式"; return }
+        guard !video || dual || camera.movieAvailable else { camera.message = "当前相机不支持录像"; return }
         cancelCountdown()
-        withAnimation(motion) { videoMode = video; showPalette = false }
+        withAnimation(motion) { videoMode = video; showPalette = false; showColorFineTune = false; showDial = false; showPro = false }
         if video { camera.liveEnabled = false } else { camera.setTorch(false) }
         if !dual { camera.setVideoMode(video, quality: camera.videoQuality) }
         Feedback.selection()
@@ -2402,7 +2404,7 @@ struct CameraScreen: View {
                 if showDial {
                 zoomDial
                 }
-                if !dual && !showPro && !showPalette && camera.maxZoom > camera.minZoom { zoomStops }
+                if !dual && !showDial && !showPro && !showPalette && camera.maxZoom > camera.minZoom { zoomStops }
                 if showPro {
                     FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
@@ -2545,7 +2547,7 @@ struct CameraScreen: View {
                     VStack(spacing: 4) {
                         captureStatus
                         draftActions
-                        if camera.maxZoom > camera.minZoom {
+                        if !showPro && !showPalette && camera.maxZoom > camera.minZoom {
                             if showDial { zoomDial } else { zoomStops }
                         }
                     }.padding(.bottom, 10)
