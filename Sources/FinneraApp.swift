@@ -200,6 +200,19 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ view: PreviewView, context: Context) {}
 }
 
+enum CameraBody: String, CaseIterable {
+    case modern = "F1", digital = "C200", analog = "F35", portrait = "P85"
+    var title: String {
+        switch self { case .modern: return "原生"; case .digital: return "千禧 CCD"; case .analog: return "35mm 胶片"; case .portrait: return "柔光人像" }
+    }
+    var look: Look {
+        switch self { case .modern: return .natural; case .digital: return .ccd; case .analog: return .film; case .portrait: return .soft }
+    }
+    var accent: Color {
+        switch self { case .modern: return .white; case .digital: return .cyan; case .analog: return .orange; case .portrait: return .pink }
+    }
+    var ratio: CGFloat { self == .analog ? 2.0 / 3.0 : 3.0 / 4.0 }
+}
 struct CameraScreen: View {
     @StateObject private var camera = Camera()
     @State private var look = Look.natural
@@ -211,6 +224,9 @@ struct CameraScreen: View {
     @State private var chroma = 0.0
     @State private var showPalette = false
     @State private var showOriginal = false
+    @State private var bodyStyle = CameraBody.modern
+    @State private var showBodies = false
+    @State private var grid = false
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -219,9 +235,39 @@ struct CameraScreen: View {
                     if pinchStart == nil { pinchStart = camera.zoom }
                     camera.setZoom((pinchStart ?? 1) * value, animated: false)
                 }.onEnded { _ in pinchStart = nil })
+            if bodyStyle != .modern {
+                GeometryReader { geo in
+                    let width = max(1, min(geo.size.width - 32, (geo.size.height * 0.56) * bodyStyle.ratio))
+                    let height = width / bodyStyle.ratio
+                    ZStack {
+                        Rectangle().fill(.black.opacity(0.72)).overlay(
+                            RoundedRectangle(cornerRadius: 20).frame(width: width, height: height).blendMode(.destinationOut)
+                        ).compositingGroup()
+                        RoundedRectangle(cornerRadius: 20).strokeBorder(bodyStyle.accent.opacity(0.65), lineWidth: 1).frame(width: width, height: height)
+                        VStack {
+                            Text(bodyStyle.rawValue + "  /  " + bodyStyle.title).font(.caption.monospaced())
+                            Spacer()
+                            Text(bodyStyle == .analog ? "135  •  FILM" : bodyStyle == .digital ? "CCD  •  AUTO" : "SOFT  •  PORTRAIT").font(.caption2.monospaced())
+                        }.padding(12).frame(width: width, height: height)
+                    }.foregroundColor(bodyStyle.accent)
+                }.allowsHitTesting(false)
+            }
+            if grid {
+                GeometryReader { geo in
+                    Path { p in
+                        for i in 1...2 {
+                            let x = geo.size.width * CGFloat(i) / 3
+                            let y = geo.size.height * CGFloat(i) / 3
+                            p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: geo.size.height))
+                            p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: geo.size.width, y: y))
+                        }
+                    }.stroke(.white.opacity(0.35), lineWidth: 0.5)
+                }.allowsHitTesting(false)
+            }
             VStack {
                 HStack {
-                    Text("Finnera").font(.headline)
+                    Button { showBodies = true } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
+                    Button { grid.toggle() } label: { Image(systemName: "grid") }.modifier(CameraButton()).accessibilityLabel("构图网格")
                     Button { withAnimation(.spring()) { showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘")
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
@@ -314,12 +360,31 @@ struct CameraScreen: View {
                     } else { Color.clear.frame(width: 44, height: 44) }
                     Spacer()
                     Button { camera.capture(look, strength: strength, tone: tone, chroma: chroma) } label: {
-                        Circle().fill(.white).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                        Circle().fill(bodyStyle.accent).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
                     }.buttonStyle(.plain).disabled(!camera.ready || camera.busy).accessibilityLabel("拍照")
                     Spacer()
                     Color.clear.frame(width: 44, height: 44)
                 }.padding(12).modifier(FloatingSurface())
             }.padding(.horizontal, 12).padding(.bottom, 12)
+        }.sheet(isPresented: $showBodies) {
+            ScrollView {
+                VStack(spacing: 12) {
+                    Text("相机收藏").font(.title2.bold()).padding()
+                    ForEach(CameraBody.allCases, id: \.self) { item in
+                        Button {
+                            withAnimation(.spring()) { bodyStyle = item; look = item.look }
+                            showBodies = false
+                        } label: {
+                            HStack(spacing: 16) {
+                                Image(systemName: "camera.fill").font(.system(size: 32)).foregroundColor(item.accent).frame(width: 64, height: 64).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                                VStack(alignment: .leading) { Text(item.rawValue).font(.headline.monospaced()); Text(item.title).font(.subheadline) }
+                                Spacer()
+                                if bodyStyle == item { Image(systemName: "checkmark.circle.fill") }
+                            }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(16).frame(maxWidth: 560)
+            }.modifier(SoftCameraEdges())
         }.preferredColorScheme(.dark).onAppear { camera.start() }.onDisappear { camera.stop() }
     }
 }
@@ -336,5 +401,12 @@ struct FloatingSurface: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 26.0, *) { content.glassEffect(.regular, in: Capsule()) }
         else { content.background(.regularMaterial, in: Capsule()) }
+    }
+}
+
+struct SoftCameraEdges: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) { content.scrollEdgeEffectStyle(.soft, for: [.top, .bottom]) }
+        else { content }
     }
 }
