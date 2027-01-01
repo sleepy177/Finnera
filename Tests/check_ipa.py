@@ -1,6 +1,6 @@
 """Inspect the exact unsigned archive uploaded for sideloading."""
 from pathlib import Path
-import hashlib, io, plistlib, struct, sys, wave, zipfile
+import os, re, hashlib, io, plistlib, struct, sys, wave, zipfile
 
 path = Path(sys.argv[1])
 with zipfile.ZipFile(path) as archive:
@@ -10,6 +10,15 @@ with zipfile.ZipFile(path) as archive:
         data = archive.read(root + name)
         assert data, name
         return data
+    assert all(name.startswith("Payload/") and ".." not in Path(name).parts for name in archive.namelist())
+    assert [name for name in archive.namelist() if name.endswith(".app/Info.plist")] == [root + "Info.plist"]
+    revision = read("Revision.txt").decode().strip()
+    assert re.fullmatch(r"[a-f0-9]{40}", revision)
+    if os.getenv("GITHUB_SHA"):
+        assert revision == os.environ["GITHUB_SHA"]
+    privacy = plistlib.loads(read("PrivacyInfo.xcprivacy"))
+    assert privacy["NSPrivacyTracking"] is False
+    print("Commit verified:", revision)
     info = plistlib.loads(read('Info.plist'))
     assert info['CFBundleIdentifier'] == 'com.sleepy177.finnera'
     assert info['MinimumOSVersion'] == '17.0' and info['UIDeviceFamily'] == [1]

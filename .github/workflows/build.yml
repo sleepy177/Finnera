@@ -2,6 +2,11 @@ name: Device IPA
 on:
   workflow_dispatch:
     inputs:
+      runner:
+        description: Host image for device builds
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15]
       package:
         description: Upload the verified device IPA
         type: boolean
@@ -10,7 +15,8 @@ on:
     branches: [main]
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner == 'macos-15' && 'macos-15' || 'macos-26' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - run: python3 Tests/select_sdk.py
@@ -44,7 +50,11 @@ jobs:
           cp AppIcon.png Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
           cp Contents.json Sources/Assets.xcassets/Contents.json
           python3 -c 'import json; json.dump({"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}},open("Sources/Assets.xcassets/AppIcon.appiconset/Contents.json","w"))'
-      - run: xcodegen generate
+      - name: Link bundle to the checked out commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf '%s\n' "$GITHUB_SHA" > "Sources/Revision.txt"
+          xcodegen generate
       - run: xcodebuild -project Finnera.xcodeproj -scheme Finnera -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$FINNERA_FLAGS" build
       - run: |
           mkdir -p Payload
@@ -53,6 +63,16 @@ jobs:
           zip -qr Finnera.ipa Payload
           unzip -t Finnera.ipa
           python3 Tests/check_ipa.py Finnera.ipa
+      - name: Attach the generated project for source delivery
+        if: github.event_name == 'workflow_dispatch' && inputs.package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Finnera-XcodeProject
+          path: |
+            Finnera.xcodeproj
+            Sources/Assets.xcassets
+            Sources/Revision.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'workflow_dispatch' || inputs.package
         with:
