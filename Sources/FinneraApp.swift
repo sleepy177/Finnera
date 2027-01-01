@@ -251,13 +251,42 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     func autoFocus() { adjustDevice { d in if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus } } }
     @Published var ready = false
+    private var wantsRunning = false
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private func observeSession() {
+        guard lifecycleObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        lifecycleObservers.append(center.addObserver(forName: .AVCaptureSessionWasInterrupted, object: session, queue: nil) { [weak self] _ in
+            DispatchQueue.main.async { self?.ready = false; self?.message = "相机会话暂时中断" }
+        })
+        lifecycleObservers.append(center.addObserver(forName: .AVCaptureSessionInterruptionEnded, object: session, queue: nil) { [weak self] _ in
+            self?.queue.async { [weak self] in
+                guard let self = self, self.wantsRunning else { return }
+                if !self.session.isRunning { self.session.startRunning() }
+                let running = self.session.isRunning
+                DispatchQueue.main.async { self.ready = running; if running { self.message = "" } }
+            }
+        })
+        lifecycleObservers.append(center.addObserver(forName: .AVCaptureSessionRuntimeError, object: session, queue: nil) { [weak self] note in
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? AVError
+            self?.queue.async { [weak self] in
+                guard let self = self else { return }
+                if error?.code == .mediaServicesWereReset && self.wantsRunning && !self.session.isRunning { self.session.startRunning() }
+                let running = self.session.isRunning
+                DispatchQueue.main.async { self.ready = running; if !running { self.message = error?.localizedDescription ?? "相机运行异常" } }
+            }
+        })
+    }
+    deinit { lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) } }
     @Published var busy = false
     @Published var message = ""
     @Published var photo: Data?
     func start() {
+        queue.async { self.wantsRunning = true; self.observeSession() }
         AVCaptureDevice.requestAccess(for: .video) { allowed in
             guard allowed else { DispatchQueue.main.async { self.message = "请在设置中允许相机权限" }; return }
             self.queue.async {
+                guard self.wantsRunning else { return }
                 if self.input == nil {
                     self.session.beginConfiguration()
                     self.session.sessionPreset = .photo
@@ -282,13 +311,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
     }
-    func stop(completion: (() -> Void)? = nil) { queue.async { self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
+    func stop(completion: (() -> Void)? = nil) { ready = false; queue.async { self.wantsRunning = false; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) {
         guard ready, !busy, !switching else { return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
         busy = true; message = ""
         let useFlash = flash
         queue.async {
+            guard self.wantsRunning, self.session.isRunning, self.output.connection(with: .video)?.isActive == true else { DispatchQueue.main.async { self.busy = false; self.message = "相机尚未准备就绪" }; return }
             self.look = look; self.strength = strength; self.tone = tone; self.chroma = chroma; self.captureRatio = ratio
             if #available(iOS 17.0, *), let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
             let settings = AVCapturePhotoSettings()
@@ -539,6 +569,8 @@ struct CameraScreen: View {
     @State private var bodyStyle = CameraBody.modern
     @State private var showBodies = false
     @State private var grid = false
+    @State private var selectedRatio: CGFloat? = nil
+    private var effectiveRatio: CGFloat? { selectedRatio ?? (bodyStyle == .modern ? nil : bodyStyle.ratio) }
     @AppStorage("finnera.onboarding.completed") private var tutorialDone = false
     @State private var showTutorial = false
     @State private var tutorialPage = 0
@@ -567,7 +599,7 @@ struct CameraScreen: View {
             if !dual && !dualChanging && scenePhase == .active { takePhoto() }
         }
     }
-    private func takePhoto() { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: bodyStyle == .modern ? nil : bodyStyle.ratio) }
+    private func takePhoto() { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: effectiveRatio) }
     @State private var confirmDiscard = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -633,9 +665,9 @@ struct CameraScreen: View {
                 }.ignoresSafeArea().allowsHitTesting(false)
             }
             if dual { DualPreview(onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
-            if bodyStyle != .modern && !dual {
+            if let framingRatio = effectiveRatio, !dual {
                 GeometryReader { geo in
-                    let ratio = geo.size.width > geo.size.height ? 1 / bodyStyle.ratio : bodyStyle.ratio
+                    let ratio = geo.size.width > geo.size.height ? 1 / framingRatio : framingRatio
                     let width = max(1, min(geo.size.width, geo.size.height * ratio))
                     let height = width / ratio
                     ZStack {
@@ -673,6 +705,13 @@ struct CameraScreen: View {
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
                     Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘").disabled(dual || dualChanging)
                     Button { timerSeconds = timerSeconds == 0 ? 3 : timerSeconds == 3 ? 10 : 0 } label: { Label(timerSeconds == 0 ? "关闭" : "\(timerSeconds)s", systemImage: "timer") }.modifier(CameraButton()).accessibilityLabel("定时拍摄").disabled(dual || dualChanging || countdown > 0)
+                    Menu { 
+                        Button("相机默认") { selectedRatio = nil }
+                        Button("1:1") { selectedRatio = 1 }
+                        Button("4:3") { selectedRatio = 3.0 / 4.0 }
+                        Button("3:2") { selectedRatio = 2.0 / 3.0 }
+                        Button("16:9") { selectedRatio = 9.0 / 16.0 }
+                    } label: { Image(systemName: "aspectratio").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄比例").disabled(dual || dualChanging)
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
                     }
