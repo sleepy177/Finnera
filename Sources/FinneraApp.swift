@@ -202,7 +202,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
             }
         }
     }
-    func stop() { queue.async { self.session.stopRunning(); DispatchQueue.main.async { self.ready = false } } }
+    func stop(completion: (() -> Void)? = nil) { queue.async { self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) {
         guard ready, !busy, !switching else { return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
@@ -319,6 +319,62 @@ enum CameraBody: String, CaseIterable {
     }
     var ratio: CGFloat { self == .analog ? 2.0 / 3.0 : 3.0 / 4.0 }
 }
+final class DualPreviewView: UIView {
+    private let session = AVCaptureMultiCamSession()
+    private let work = DispatchQueue(label: "finnera.multicam")
+    private let rear = AVCaptureVideoPreviewLayer()
+    private let front = AVCaptureVideoPreviewLayer()
+    private let status = UILabel()
+    private var offset = CGPoint.zero
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        rear.videoGravity = .resizeAspectFill; front.videoGravity = .resizeAspectFill
+        layer.addSublayer(rear); layer.addSublayer(front)
+        front.cornerRadius = 16; front.masksToBounds = true
+        status.textColor = .white; status.textAlignment = .center; status.numberOfLines = 0
+        addSubview(status)
+        addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan(_:))))
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:)") }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        rear.frame = bounds
+        let w = min(bounds.width * 0.32, 160), h = w * 1.33
+        front.frame = CGRect(x: min(max(12, bounds.width-w-16+offset.x), max(12,bounds.width-w-12)), y: min(max(12, 100+offset.y), max(12,bounds.height-h-12)), width: w, height: h)
+        status.frame = bounds.insetBy(dx: 24, dy: 24)
+    }
+    @objc private func pan(_ g: UIPanGestureRecognizer) {
+        if g.state == .began && !front.frame.contains(g.location(in: self)) { g.isEnabled = false; g.isEnabled = true; return }
+        let delta = g.translation(in: self); offset.x += delta.x; offset.y += delta.y
+        g.setTranslation(.zero, in: self); setNeedsLayout()
+    }
+    func start() {
+        work.async {
+            guard AVCaptureMultiCamSession.isMultiCamSupported else { self.fail(); return }
+            self.session.beginConfiguration()
+            var valid = true
+            for (position, preview) in [(AVCaptureDevice.Position.back, self.rear), (.front, self.front)] {
+                guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
+                      let input = try? AVCaptureDeviceInput(device: device), self.session.canAddInput(input) else { valid = false; break }
+                self.session.addInputWithNoConnections(input)
+                preview.setSessionWithNoConnection(self.session)
+                guard let port = input.ports(for: .video, sourceDeviceType: device.deviceType, sourceDevicePosition: position).first else { valid = false; break }
+                let connection = AVCaptureConnection(inputPort: port, videoPreviewLayer: preview)
+                guard self.session.canAddConnection(connection) else { valid = false; break }
+                self.session.addConnection(connection)
+            }
+            self.session.commitConfiguration()
+            if valid && self.session.hardwareCost <= 1 { self.session.startRunning(); if !self.session.isRunning { self.fail() } } else { self.fail() }
+        }
+    }
+    private func fail() { DispatchQueue.main.async { self.status.text = "双摄暂不可用，请关闭双摄后重试" } }
+    func stop() { work.async { if self.session.isRunning { self.session.stopRunning() } } }
+}
+struct DualPreview: UIViewRepresentable {
+    func makeUIView(context: Context) -> DualPreviewView { let v = DualPreviewView(); v.start(); return v }
+    func updateUIView(_ uiView: DualPreviewView, context: Context) {}
+    static func dismantleUIView(_ uiView: DualPreviewView, coordinator: ()) { uiView.stop() }
+}
 struct CameraScreen: View {
     @StateObject private var camera = Camera()
     @State private var look = Look.natural
@@ -337,6 +393,8 @@ struct CameraScreen: View {
     @State private var showTutorial = false
     @State private var tutorialPage = 0
     @State private var showPro = false
+    @State private var dual = false
+    @State private var dualChanging = false
     @State private var showPhoto = false
     @State private var confirmDiscard = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -349,7 +407,8 @@ struct CameraScreen: View {
                     if pinchStart == nil { pinchStart = camera.zoom }
                     camera.setZoom((pinchStart ?? 1) * value, animated: false)
                 }.onEnded { _ in pinchStart = nil })
-            if bodyStyle != .modern {
+            if dual { DualPreview().ignoresSafeArea().transition(.opacity) }
+            if bodyStyle != .modern && !dual {
                 GeometryReader { geo in
                     let width = max(1, min(geo.size.width - 32, (geo.size.height * 0.56) * bodyStyle.ratio))
                     let height = width / bodyStyle.ratio
@@ -387,6 +446,14 @@ struct CameraScreen: View {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
                     }
                     Spacer()
+                    if AVCaptureMultiCamSession.isMultiCamSupported {
+                        Button {
+                            guard !dualChanging, !camera.busy else { return }
+                            dualChanging = true
+                            if dual { withAnimation(motion) { dual = false }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }
+                            else { camera.stop { withAnimation(motion) { dual = true }; dualChanging = false } }
+                        } label: { Image(systemName: dual ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle").foregroundColor(dual ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel(dual ? "关闭双摄预览" : "开启双摄预览").disabled(dualChanging)
+                    }
                     if camera.photo != nil {
                         Button { camera.save() } label: { Image(systemName: "square.and.arrow.down") }
                             .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy)
@@ -512,9 +579,9 @@ struct CameraScreen: View {
                     Spacer()
                     Button { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: bodyStyle == .modern ? nil : bodyStyle.ratio) } label: {
                         Circle().fill(bodyStyle.accent).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
-                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy).accessibilityLabel("拍照")
+                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy || dual || dualChanging).accessibilityLabel("拍照")
                     Spacer()
-                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching).accessibilityLabel("切换摄像头")
+                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching || dual || dualChanging).accessibilityLabel("切换摄像头")
                 }.padding(12).modifier(FloatingSurface())
             }.padding(.horizontal, 12).padding(.bottom, 12)
         }.sheet(isPresented: $showPhoto) {
