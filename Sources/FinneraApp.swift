@@ -45,6 +45,19 @@ enum Look: String, CaseIterable, Codable {
     }
     static let context = CIContext()
     func process(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool = false) -> CIImage {
+        let a = strength.isFinite ? min(max(strength, 0), 1) : 0
+        guard a > 0 else { return raw }
+        let t = tone.isFinite ? min(max(tone, -1), 1) : 0
+        let c = chroma.isFinite ? min(max(chroma, -1), 1) : 0
+        let target = fullLook(raw, strength: 1, tone: t, chroma: c, preview: preview)
+        guard a < 1 else { return target }
+        let blend = CIFilter.dissolveTransition()
+        blend.inputImage = raw
+        blend.targetImage = target
+        blend.time = Float(a)
+        return (blend.outputImage ?? raw).cropped(to: raw.extent)
+    }
+    private func fullLook(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool) -> CIImage {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return raw }
         if let base = stockBase {
             let profiles: [(Float, Float, Float, CGFloat, CGFloat, CGFloat, CGFloat)] = [
@@ -91,7 +104,7 @@ enum Look: String, CaseIterable, Codable {
             guard profiles.indices.contains(index) else { return raw }
             let p = profiles[index]
             let a = Float(min(max(strength,0),1))
-            let result = base.process(raw, strength: strength, tone: tone, chroma: chroma, preview: preview)
+            let result = base.fullLook(raw, strength: strength, tone: tone, chroma: chroma, preview: preview)
             let grade = CIFilter.colorControls()
             grade.inputImage = result
             grade.saturation = 1 + (p.0 - 1) * a
@@ -114,7 +127,22 @@ enum Look: String, CaseIterable, Codable {
         let amount = Float(min(max(strength, 0), 1))
         let color = CIFilter.colorControls()
         color.inputImage = raw
-        let saturation: Float = self == .natural ? 1 : self == .mono ? 0 : self == .ccd ? 1.08 : self == .film ? 0.86 : 0.96
+        let saturation: Float
+        switch self {
+        case .natural: saturation = 1
+        case .mono: saturation = 0
+        case .ccd: saturation = 1.08
+        case .film: saturation = 0.86
+        case .cool: saturation = 0.92
+        case .warm: saturation = 1.04
+        case .soft: saturation = 0.88
+        case .portrait: saturation = 0.98
+        case .negative: saturation = 1.02
+        case .cinema: saturation = 0.93
+        case .vintage: saturation = 0.90
+        case .street: saturation = 0.95
+        default: saturation = 1
+        }
         color.saturation = max(0, 1 + (saturation - 1 + Float(chroma) * 0.45) * amount)
         color.contrast = 1 + (self == .natural ? 0 : self == .ccd ? 0.18 : -0.07) * amount
         color.brightness = (self == .natural ? 0 : 0.015) * amount
