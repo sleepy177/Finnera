@@ -1322,6 +1322,7 @@ struct CameraScreen: View {
                                 Button("4:3") { selectedRatio = 3.0 / 4.0 }
                                 Button("3:2") { selectedRatio = 2.0 / 3.0 }
                                 Button("16:9") { selectedRatio = 9.0 / 16.0 }
+                                Button("XPan · 65:24") { selectedRatio = 24.0 / 65.0 }
                             }
                         } else {
                             Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
