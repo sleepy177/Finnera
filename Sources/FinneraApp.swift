@@ -512,6 +512,7 @@ struct CameraPreview: UIViewRepresentable {
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
         view.preview.session = session
+#if FINNERA_DUO_SDK
         if #available(iOS 27.1, *) {
             context.coordinator.direction = AVCaptureDeviceDirectionCoordinator(
                 view: view,
@@ -523,6 +524,7 @@ struct CameraPreview: UIViewRepresentable {
                 }
             )
         }
+#endif
         view.preview.videoGravity = .resizeAspectFill
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:))))
         return view
@@ -720,6 +722,7 @@ struct CameraScreen: View {
     private var sideControls: Bool { verticalSizeClass == .compact }
     private func cameraControlRegion(_ geometry: GeometryProxy) -> CGRect {
         let bounds = CGRect(origin: .zero, size: geometry.size)
+#if FINNERA_DUO_SDK
         if #available(iOS 27.1, *) {
             var region = bounds
             for division in geometry.reservedRegions(kind: .division) {
@@ -746,6 +749,7 @@ struct CameraScreen: View {
             }
             return region
         }
+#endif
         return bounds
     }
     private func refreshLiveLook() { camera.updateLiveLook(look, strength: strength, tone: tone, chroma: chroma) }
