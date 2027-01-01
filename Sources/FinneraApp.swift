@@ -2535,8 +2535,71 @@ struct CameraScreen: View {
             .foregroundColor(.white)
         }.background(Color.black.ignoresSafeArea())
     }
+    private var nativeCameraLayout: some View {
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                topControls.padding(.horizontal, 12).padding(.bottom, 8)
+                ZStack(alignment: .bottom) {
+                    captureSurface
+                    ViewfinderInput(camera: camera, changeMode: changeMode)
+                    VStack(spacing: 4) {
+                        captureStatus
+                        draftActions
+                        if camera.maxZoom > camera.minZoom {
+                            if showDial { zoomDial } else { zoomStops }
+                        }
+                    }.padding(.bottom, 10)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: min(geo.size.width / (videoMode ? 9.0 / 16.0 : (effectiveRatio ?? 3.0 / 4.0)), max(100, geo.size.height - 220)))
+                .clipped()
+                Spacer(minLength: 0)
+                if showPro {
+                    FinneraProPanel(camera: camera, compact: true, close: { showPro = false })
+                } else if showPalette {
+                    if showColorFineTune {
+                        Button("返回风格") { showColorFineTune = false }
+                        FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: true)
+                    } else { lookPalette }
+                }
+                HStack {
+                    Button { withAnimation(motion) { showPro.toggle(); showPalette = false } } label: {
+                        Image(systemName: "slider.horizontal.3").frame(width: 48, height: 48)
+                    }.buttonStyle(.plain).accessibilityLabel("专业参数")
+                    Spacer()
+                    Button {
+                        if videoMode { camera.toggleRecording() } else { triggerShutter() }
+                    } label: {
+                        Circle().fill(videoMode ? Color.red : Color.white)
+                            .frame(width: 66, height: 66)
+                            .overlay { if camera.recording { RoundedRectangle(cornerRadius: 5).fill(.white).frame(width: 24, height: 24) } }
+                            .padding(5).overlay(Circle().strokeBorder(.gray, lineWidth: 2))
+                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy || camera.switching)
+                    .accessibilityLabel(videoMode ? "录像" : "拍照")
+                    Spacer()
+                    Button { withAnimation(motion) { showPro = false; showPalette.toggle(); showColorFineTune = false } } label: {
+                        Image(systemName: "circle.grid.3x3.fill").frame(width: 48, height: 48)
+                    }.buttonStyle(.plain).accessibilityLabel("摄影风格").disabled(camera.liveEnabled || !camera.dataVideo)
+                }.padding(.horizontal, 24).padding(.vertical, 8)
+                HStack(spacing: 8) {
+                    Button {
+                        if camera.thumbnail != nil { showOriginal = false; showPhoto = true } else { showLibrary = true }
+                    } label: {
+                        if let image = camera.thumbnail {
+                            Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(Circle())
+                        } else { Image(systemName: "photo").frame(width: 44, height: 44) }
+                    }.buttonStyle(.plain).disabled(recordingActive || changing)
+                    Spacer(minLength: 0)
+                    modePicker.padding(.horizontal, 8).background(.white.opacity(0.08), in: Capsule())
+                    Spacer(minLength: 0)
+                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath").frame(width: 44, height: 44) }
+                        .buttonStyle(.plain).disabled(recordingActive || changing).accessibilityLabel("切换摄像头")
+                }.padding(.horizontal, 16).padding(.bottom, 8)
+            }.foregroundColor(.white)
+        }.background(Color.black.ignoresSafeArea())
+    }
     @ViewBuilder private var cameraLayers: some View {
-        if bodyStyle != .modern && !dual { retroCamera } else {
+        if bodyStyle != .modern && !dual { retroCamera } else if !dual && !sideControls { nativeCameraLayout } else {
 #if FINNERA_DUO_SDK
         if #available(iOS 27.1, *) {
             ArrangementView {
