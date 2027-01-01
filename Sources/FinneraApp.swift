@@ -57,6 +57,21 @@ enum Look: String, CaseIterable, Codable {
             kCIInputBackgroundImageKey: raw, kCIInputMaskImageKey: mask
         ]).cropped(to: raw.extent)
     }
+    private static func adjustPalette(_ image: CIImage, tone: Double, chroma: Double) -> CIImage {
+        guard tone != 0 || chroma != 0 else { return image }
+        let color = CIFilter.colorControls()
+        color.inputImage = image
+        color.saturation = Float(1 + chroma * 0.45)
+        let curve = CIFilter.toneCurve()
+        curve.inputImage = color.outputImage ?? image
+        let shift = CGFloat(tone) * 0.15
+        curve.point0 = CGPoint(x: 0, y: 0)
+        curve.point1 = CGPoint(x: 0.25, y: 0.25 + shift)
+        curve.point2 = CGPoint(x: 0.5, y: 0.5 + shift)
+        curve.point3 = CGPoint(x: 0.75, y: 0.75 + shift * 0.6)
+        curve.point4 = CGPoint(x: 1, y: 1)
+        return (curve.outputImage ?? image).cropped(to: image.extent)
+    }
     private func fullLook(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool) -> CIImage {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return raw }
         if let base = stockBase {
@@ -104,7 +119,7 @@ enum Look: String, CaseIterable, Codable {
             guard profiles.indices.contains(index) else { return raw }
             let p = profiles[index]
             let a = Float(min(max(strength,0),1))
-            let result = base.fullLook(raw, strength: 1, tone: tone, chroma: chroma, preview: preview)
+            let result = base.fullLook(raw, strength: 1, tone: 0, chroma: 0, preview: preview)
             let grade = CIFilter.colorControls()
             grade.inputImage = result
             grade.saturation = 1 + (p.0 - 1) * a
@@ -121,7 +136,7 @@ enum Look: String, CaseIterable, Codable {
             curve.point2 = CGPoint(x:0.5,y:0.5)
             curve.point3 = CGPoint(x:0.75,y:0.75-p.6*CGFloat(a)*0.4)
             curve.point4 = CGPoint(x:1,y:1-p.6*CGFloat(a))
-            return (curve.outputImage ?? result).cropped(to:raw.extent)
+            return Self.adjustPalette((curve.outputImage ?? result).cropped(to: raw.extent), tone: tone, chroma: chroma)
         }
         let extent = raw.extent
         let amount = Float(min(max(strength, 0), 1))
@@ -621,7 +636,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var lastHistogramTime = 0.0
     func setHistogramEnabled(_ enabled: Bool) { previewQueue.async { self.histogramEnabled = enabled } }
     private func calculateHistogram(_ image: CIImage) -> [CGFloat]? {
-        let small = image.transformed(by: CGAffineTransform(scaleX: 64 / image.extent.width, y: 64 / image.extent.height))
+        let e = image.extent
+        guard !e.isEmpty, !e.isInfinite, e.width.isFinite, e.height.isFinite else { return nil }
+        let small = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)).transformed(by: CGAffineTransform(scaleX: 64 / e.width, y: 64 / e.height))
         var pixels = [UInt8](repeating: 0, count: 64 * 64 * 4)
         pixels.withUnsafeMutableBytes { bytes in
             if let base = bytes.baseAddress { previewContext.render(small, toBitmap: base, rowBytes: 64 * 4, bounds: CGRect(x: 0, y: 0, width: 64, height: 64), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()) }
@@ -639,7 +656,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let assists = monitoring
         revision += 1
         let next = revision
-        if !assists.enabled && !settings.enabled && (strength <= 0 || (look == .natural && tone == 0 && chroma == 0)) { filteredFrame = nil }
+        if !assists.enabled && !settings.enabled && (!strength.isFinite || strength <= 0 || (look == .natural && tone == 0 && chroma == 0)) { filteredFrame = nil }
         previewQueue.async { self.activeRevision = next; self.aids = assists; self.previewPortrait = settings; self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -683,8 +700,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         DispatchQueue.main.async {
             defer { self.previewDelivery.signal() }
             if self.revision == token, let frame { self.filteredFrame = frame }
-            if self.subjectGeneration == generation, let subject { self.subjectFrame = subject }
-            if let values { self.histogram = values }
+            if self.revision == token, self.subjectGeneration == generation, let subject { self.subjectFrame = subject }
+            if self.revision == token, let values { self.histogram = values }
         }
     }
     private var facing: [String: Bool] = [:]
