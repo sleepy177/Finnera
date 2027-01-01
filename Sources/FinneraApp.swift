@@ -1298,9 +1298,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 request.addResource(with: .photo, data: export, options: nil)
                 if let paired = paired { request.addResource(with: .pairedVideo, fileURL: paired, options: nil) }
             } completionHandler: { success, error in
+                var archiveError: String?
+                if success {
+                    do { try JournalCaptureArchive.store(export) }
+                    catch { archiveError = error.localizedDescription }
+                }
+                let archiveFailure = archiveError
                 DispatchQueue.main.async {
                     self.busy = false
-                    self.message = success ? "已保存到相册" : (error?.localizedDescription ?? "保存失败")
+                    self.message = success ? (archiveFailure == nil ? "已保存到相册" : "已保存到相册，但 App 内归档失败") : (error?.localizedDescription ?? "保存失败")
                     if success { self.unsaved = false; self.pairedDraft = false; do { try self.removeDraft(); if let paired = paired { try FileManager.default.removeItem(at: paired) } } catch { self.message = "照片已保存，但草稿清理失败" }; if Feedback.enabled && continueSeries == 0 { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
                     if success && continueSeries > 0 && self.ready && !self.switching {
                         let recipe = self.recipe
@@ -2771,7 +2777,7 @@ struct CameraScreen: View {
                 JournalEditor(photo: UIGraphicsImageRenderer(size: CGSize(width: 3, height: 4)).image { context in
                     UIColor.white.setFill()
                     context.fill(CGRect(x: 0, y: 0, width: 3, height: 4))
-                }, captureDate: Date(), captureLocation: nil, startsBlank: true, appPhoto: camera.thumbnail.map { UIImage(cgImage: $0) })
+                }, captureDate: Date(), captureLocation: nil, startsBlank: true, appPhoto: camera.unsaved ? camera.photo.flatMap { UIImage(data: $0) } : nil)
             }
             .sheet(isPresented: $reviewMovie) {
                 if let url = camera.pendingMovie { MovieDraftView(camera: camera, url: url) }
