@@ -446,6 +446,23 @@ struct CameraScreen: View {
     private var motion: Animation { reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.86) }
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     private var sideControls: Bool { verticalSizeClass == .compact }
+    private func cameraControlRegion(_ geometry: GeometryProxy) -> CGRect {
+        let bounds = CGRect(origin: .zero, size: geometry.size)
+        if #available(iOS 27.1, *) {
+            var region = bounds
+            for division in geometry.reservedRegions(kind: .division, options: [], layoutDirectionBehavior: .fixed) {
+                let f = division.frame.intersection(region)
+                guard !f.isNull, !f.isEmpty else { continue }
+                if f.height >= f.width {
+                    region = CGRect(x: f.maxX, y: region.minY, width: max(0, region.maxX - f.maxX), height: region.height)
+                } else {
+                    region = CGRect(x: region.minX, y: f.maxY, width: region.width, height: max(0, region.maxY - f.maxY))
+                }
+            }
+            return region
+        }
+        return bounds
+    }
     private func captureDock(vertical: Bool) -> some View {
         AnyCameraStack(vertical: vertical) {
             if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
@@ -498,6 +515,9 @@ struct CameraScreen: View {
                     }.stroke(.white.opacity(0.35), lineWidth: 0.5)
                 }.allowsHitTesting(false).transition(.opacity)
             }
+            GeometryReader { geometry in
+                let region = cameraControlRegion(geometry)
+                ZStack {
             VStack {
                 ScrollView(.horizontal, showsIndicators: false) { HStack {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
@@ -636,6 +656,9 @@ struct CameraScreen: View {
                 if !sideControls { captureDock(vertical: false) }
             }.padding(.horizontal, 12).padding(.bottom, 12).padding(.trailing, sideControls ? 100 : 0)
             if sideControls { HStack { Spacer(); captureDock(vertical: true).frame(width: 88).padding(8) }.transition(.opacity) }
+                }.frame(width: region.width, height: region.height)
+                 .position(x: region.midX, y: region.midY)
+            }
         }.sheet(isPresented: $showPhoto) {
             VStack {
                 HStack {
