@@ -12,7 +12,7 @@ import CoreMotion
 }
 
 enum Look: String, CaseIterable {
-    case natural = "原色", ccd = "CCD", film = "胶片", cool = "冷白", warm = "暖调", mono = "黑白", soft = "柔光"
+    case natural = "原色", ccd = "CCD", film = "胶片", cool = "冷白", warm = "暖调", mono = "黑白", soft = "柔光", cinema = "电影", negative = "彩负", portrait = "自然人像", vintage = "褪色", street = "街拍"
     static let context = CIContext()
     func render(_ data: Data, strength: Double = 1, tone: Double = 0, chroma: Double = 0) -> Data? {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return data }
@@ -63,6 +63,30 @@ enum Look: String, CaseIterable {
                 let gray = noise.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
                 let grain = gray.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(amount) * 0.09)])
                 result = grain.applyingFilter("CISoftLightBlendMode", parameters: [kCIInputBackgroundImageKey: result]).cropped(to: extent)
+            }
+        }
+        if [.cinema, .negative, .portrait, .vintage, .street].contains(self) {
+            let grade = CIFilter.colorControls()
+            grade.inputImage = result
+            grade.saturation = 1 + (self == .negative ? 0.16 : self == .street ? -0.28 : self == .portrait ? -0.04 : -0.16) * amount
+            grade.contrast = 1 + (self == .street ? 0.24 : self == .vintage ? -0.18 : self == .cinema ? 0.10 : 0.03) * amount
+            grade.brightness = (self == .vintage ? 0.035 : 0) * amount
+            result = grade.outputImage ?? result
+            let curve = CIFilter.toneCurve()
+            curve.inputImage = result
+            let a = CGFloat(amount)
+            curve.point0 = CGPoint(x: 0, y: (self == .vintage ? 0.10 : self == .cinema ? 0.035 : 0.015) * a)
+            curve.point1 = CGPoint(x: 0.25, y: 0.25 + (self == .street ? -0.045 : 0.025) * a)
+            curve.point2 = CGPoint(x: 0.5, y: 0.5)
+            curve.point3 = CGPoint(x: 0.75, y: 0.75 + (self == .negative ? 0.045 : -0.025) * a)
+            curve.point4 = CGPoint(x: 1, y: 1 - 0.025 * a)
+            result = curve.outputImage ?? result
+            if self == .cinema || self == .negative {
+                let balance = CIFilter.temperatureAndTint()
+                balance.inputImage = result
+                balance.neutral = CIVector(x: 6500, y: 0)
+                balance.targetNeutral = CIVector(x: 6500 + (self == .cinema ? 450 : -350) * a, y: 4 * a)
+                result = balance.outputImage ?? result
             }
         }
         return result.cropped(to: extent)
@@ -630,7 +654,7 @@ final class DualCaptureBridge: ObservableObject {
     @Published var recording = false
     @Published var busy = false
 }
-final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegate {
+final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     weak var bridge: DualCaptureBridge?
     var onPhoto: ((Data) -> Void)?
     var onMovie: ((URL) -> Void)?
