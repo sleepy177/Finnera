@@ -74,6 +74,23 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     private var tone: Double = 0
     private var chroma: Double = 0
     private var captureRatio: CGFloat?
+    private static var draftURL: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("FinneraDraft.plist") }
+    override init() {
+        super.init()
+        if let data = try? Data(contentsOf: Self.draftURL), let draft = try? PropertyListDecoder().decode([String: Data].self, from: data), let image = draft["photo"] {
+            photo = image; original = draft["original"]; unsaved = true
+        }
+    }
+    private func persistDraft(_ image: Data, original: Data?) throws {
+        var draft = ["photo": image]
+        if let original = original { draft["original"] = original }
+        let url = Self.draftURL
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try PropertyListEncoder().encode(draft).write(to: url, options: .atomic)
+    }
+    private func removeDraft() throws {
+        if FileManager.default.fileExists(atPath: Self.draftURL.path) { try FileManager.default.removeItem(at: Self.draftURL) }
+    }
     @Published var unsaved = false
     @Published var front = false
     @Published var activeDevice: AVCaptureDevice?
@@ -233,11 +250,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
         }
         DispatchQueue.main.async {
             self.busy = false
-            if let data = data, error == nil { self.photo = data; self.original = original; self.unsaved = true }
+            if let data = data, error == nil {
+                self.photo = data; self.original = original; self.unsaved = true
+                do { try self.persistDraft(data, original: original) } catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)" }
+            }
             else { self.message = error?.localizedDescription ?? "照片处理失败" }
         }
     }
-    func discard() { guard !busy else { return }; unsaved = false; photo = nil; original = nil; message = "" }
+    func discard() { guard !busy else { return }; do { try removeDraft(); unsaved = false; photo = nil; original = nil; message = "" } catch { message = error.localizedDescription } }
     func flip() {
         guard ready, !busy, !switching else { return }
         switching = true
@@ -280,7 +300,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
                 DispatchQueue.main.async {
                     self.busy = false
                     self.message = success ? "已保存到相册" : (error?.localizedDescription ?? "保存失败")
-                    if success { self.unsaved = false; UINotificationFeedbackGenerator().notificationOccurred(.success) }
+                    if success { self.unsaved = false; do { try self.removeDraft() } catch { self.message = "照片已保存，但草稿清理失败" }; UINotificationFeedbackGenerator().notificationOccurred(.success) }
                 }
             }
         }
@@ -373,6 +393,8 @@ final class DualPreviewView: UIView {
     private var swapped = false
     var onFailure: (() -> Void)?
     private var offset = CGPoint.zero
+    private var insetScale: CGFloat = 1
+    private var pinchBase: CGFloat = 1
     override init(frame: CGRect) {
         super.init(frame: frame)
         rear.videoGravity = .resizeAspectFill; front.videoGravity = .resizeAspectFill
@@ -381,6 +403,7 @@ final class DualPreviewView: UIView {
         status.textColor = .white; status.textAlignment = .center; status.numberOfLines = 0
         addSubview(status)
         addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan(_:))))
+        addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(resizeInset(_:))))
         let tap = UITapGestureRecognizer(target: self, action: #selector(swap(_:))); tap.numberOfTapsRequired = 2; addGestureRecognizer(tap)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
@@ -390,7 +413,7 @@ final class DualPreviewView: UIView {
         main.frame = bounds; main.cornerRadius = 0
         inset.cornerRadius = 16; inset.masksToBounds = true
         layer.insertSublayer(inset, above: main)
-        let w = min(bounds.width * 0.32, 160), h = w * 1.33
+        let w = max(1, min(bounds.width * 0.32 * insetScale, min(bounds.width - 24, (bounds.height - 24) / 1.33))), h = w * 1.33
         inset.frame = CGRect(x: min(max(12, bounds.width-w-16+offset.x), max(12,bounds.width-w-12)), y: min(max(12, 100+offset.y), max(12,bounds.height-h-12)), width: w, height: h)
         offset = CGPoint(x: inset.frame.minX - (bounds.width-w-16), y: inset.frame.minY - 100)
         status.frame = bounds.insetBy(dx: 24, dy: 24)
@@ -399,6 +422,13 @@ final class DualPreviewView: UIView {
         if g.state == .began && !(swapped ? rear : front).frame.contains(g.location(in: self)) { g.isEnabled = false; g.isEnabled = true; return }
         let delta = g.translation(in: self); offset.x += delta.x; offset.y += delta.y
         g.setTranslation(.zero, in: self); setNeedsLayout()
+    }
+    @objc private func resizeInset(_ g: UIPinchGestureRecognizer) {
+        if g.state == .began {
+            guard (swapped ? rear : front).frame.contains(g.location(in: self)) else { g.isEnabled = false; g.isEnabled = true; return }
+            pinchBase = insetScale
+        }
+        if g.state == .changed { insetScale = min(1.8, max(0.65, pinchBase * g.scale)); setNeedsLayout() }
     }
     @objc private func swap(_ g: UITapGestureRecognizer) {
         guard (swapped ? rear : front).frame.contains(g.location(in: self)) else { return }
@@ -456,6 +486,7 @@ struct CameraScreen: View {
     @State private var dualChanging = false
     @State private var showPhoto = false
     @State private var confirmDiscard = false
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var motion: Animation { reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.86) }
     @Environment(\.verticalSizeClass) private var verticalSizeClass
@@ -743,7 +774,10 @@ struct CameraScreen: View {
                     else { withAnimation(motion) { tutorialPage += 1 } }
                 }.modifier(CameraButton())
             }.padding(24).preferredColorScheme(.dark)
-        }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { camera.stop() }
+        }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { camera.stop() }.onChange(of: scenePhase) { phase in
+            if phase == .background { camera.stop(); dual = false; dualChanging = false }
+            else if phase == .active && tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() }
+        }
     }
 }
 struct CameraButton: ViewModifier {
