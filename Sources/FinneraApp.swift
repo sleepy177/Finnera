@@ -68,10 +68,53 @@ enum Look: String, CaseIterable {
     }
 }
 
-final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
+final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureFileOutputRecordingDelegate {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "finnera.capture")
     private let output = AVCapturePhotoOutput()
+    private let movieOutput = AVCaptureMovieFileOutput()
+    @Published private(set) var recording = false
+    @Published private(set) var movieAvailable = false
+    @Published private(set) var pendingMovie: URL?
+    private var audioInput: AVCaptureDeviceInput?
+    func toggleRecording() {
+        guard ready, !busy, !switching, movieAvailable else { return }
+        if recording { queue.async { if self.movieOutput.isRecording { self.movieOutput.stopRecording() } }; return }
+        guard pendingMovie == nil else { message = "请先保存上一段录像"; return }
+        busy = true
+        AVCaptureDevice.requestAccess(for: .audio) { allowed in
+            self.queue.async {
+                guard self.wantsRunning, self.session.isRunning else { DispatchQueue.main.async { self.busy = false }; return }
+                if allowed && self.audioInput == nil, let microphone = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: microphone) {
+                    self.session.beginConfiguration()
+                    if self.session.canAddInput(input) { self.session.addInput(input); self.audioInput = input }
+                    self.session.commitConfiguration()
+                }
+                guard let connection = self.movieOutput.connection(with: .video), connection.isActive else { DispatchQueue.main.async { self.busy = false; self.message = "录像连接不可用" }; return }
+                if #available(iOS 17.0, *), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
+                else if connection.isVideoOrientationSupported { connection.videoOrientation = .portrait }
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+                self.movieOutput.startRecording(to: url, recordingDelegate: self)
+            }
+        }
+    }
+    func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
+        DispatchQueue.main.async { self.recording = true; self.busy = false }
+    }
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
+        let successful = error == nil || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
+        DispatchQueue.main.async { self.recording = false; self.busy = false; if successful { self.pendingMovie = outputFileURL; self.message = "录像完成，请保存" } else { try? FileManager.default.removeItem(at: outputFileURL); self.message = error?.localizedDescription ?? "录像失败" } }
+    }
+    func saveMovie() {
+        guard let url = pendingMovie, !busy, !recording else { return }
+        busy = true
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else { DispatchQueue.main.async { self.busy = false; self.message = "请允许添加照片" }; return }
+            PHPhotoLibrary.shared().performChanges { PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: url, options: nil) } completionHandler: { success, error in
+                DispatchQueue.main.async { self.busy = false; if success { self.pendingMovie = nil; try? FileManager.default.removeItem(at: url); self.message = "录像已保存" } else { self.message = error?.localizedDescription ?? "录像保存失败" } }
+            }
+        }
+    }
     private let videoOutput = AVCaptureVideoDataOutput()
     private let previewQueue = DispatchQueue(label: "finnera.live-filter", qos: .userInitiated)
     private let previewContext = CIContext(options: [.cacheIntermediates: false])
@@ -323,6 +366,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     self.videoOutput.alwaysDiscardsLateVideoFrames = true
                     self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                     if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput); self.videoOutput.setSampleBufferDelegate(self, queue: self.previewQueue); self.configurePreviewConnection() }
+                    if self.session.canAddOutput(self.movieOutput) { self.session.addOutput(self.movieOutput); DispatchQueue.main.async { self.movieAvailable = true } }
                     self.configureZoom(device)
                     self.configurePro(device)
                     DispatchQueue.main.async { self.activeDevice = device }
@@ -335,7 +379,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     func stop(completion: (() -> Void)? = nil) { ready = false; queue.async { self.wantsRunning = false; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) {
-        guard ready, !busy, !switching else { return }
+        guard ready, !busy, !switching, !recording else { return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
         busy = true; message = ""
         let useFlash = flash
@@ -369,7 +413,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     func discard() { guard !busy else { return }; do { try removeDraft(); unsaved = false; photo = nil; original = nil; message = "" } catch { message = error.localizedDescription } }
     func flip() {
-        guard ready, !busy, !switching else { return }
+        guard ready, !busy, !switching, !recording else { return }
         switching = true
         let next: AVCaptureDevice.Position = front ? .back : .front
         queue.async {
@@ -601,6 +645,7 @@ struct CameraScreen: View {
     @State private var dual = false
     @State private var dualChanging = false
     @State private var showPhoto = false
+    @State private var videoMode = false
     @State private var timerSeconds = 0
     @State private var countdown = 0
     @State private var countdownTask: Task<Void, Never>?
@@ -666,11 +711,11 @@ struct CameraScreen: View {
                         Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
                     } else { Color.clear.frame(width: 44, height: 44) }
                     Spacer(minLength: 8)
-                    Button { triggerShutter() } label: {
-                        Circle().fill(bodyStyle.accent).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
-                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy || dual || dualChanging).accessibilityLabel("拍照")
+                    Button { if videoMode { camera.toggleRecording() } else { triggerShutter() } } label: {
+                        Circle().fill(videoMode ? Color.red : bodyStyle.accent).frame(width: 62, height: 62).overlay { if camera.recording { RoundedRectangle(cornerRadius: 5).fill(.white).frame(width: 24, height: 24) } }.padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy || dual || dualChanging).accessibilityLabel(videoMode ? (camera.recording ? "停止录像" : "开始录像") : "拍照")
                     Spacer(minLength: 8)
-                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching || dual || dualChanging).accessibilityLabel("切换摄像头")
+                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching || camera.recording || dual || dualChanging).accessibilityLabel("切换摄像头")
                 
         }.padding(12).modifier(PaletteSurface())
     }
@@ -735,13 +780,17 @@ struct CameraScreen: View {
                         Button("3:2") { selectedRatio = 2.0 / 3.0 }
                         Button("16:9") { selectedRatio = 9.0 / 16.0 }
                     } label: { Image(systemName: "aspectratio").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄比例").disabled(dual || dualChanging)
+                    if camera.movieAvailable {
+                        Button { cancelCountdown(); videoMode.toggle(); if videoMode { look = .natural; tone = 0; chroma = 0 } } label: { Label(videoMode ? "录像" : "照片", systemImage: videoMode ? "video.fill" : "camera.fill") }.modifier(CameraButton()).disabled(camera.recording || camera.busy || dual || dualChanging)
+                    }
+                    if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
                     }
                     Spacer()
                     if AVCaptureMultiCamSession.isMultiCamSupported {
                         Button {
-                            guard !dualChanging, !camera.busy else { return }
+                            guard !dualChanging, !camera.busy, !camera.recording else { return }
                             dualChanging = true
                             if dual { withAnimation(motion) { dual = false }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }
                             else { withAnimation(motion) { showPro = false; showPalette = false; showDial = false }; camera.stop { withAnimation(motion) { dual = true }; dualChanging = false } }
@@ -882,7 +931,7 @@ struct CameraScreen: View {
                             Text(item.rawValue).font(.subheadline.weight(look == item ? .bold : .regular))
                         }.modifier(CameraButton())
                     }
-                }.padding(4) }
+                }.padding(4) }.disabled(videoMode)
                 if !sideControls { captureDock(vertical: false) }
             }.padding(.horizontal, 12).padding(.bottom, 12).padding(.trailing, sideControls ? 100 : 0)
             if sideControls { HStack { Spacer(); captureDock(vertical: true).frame(width: 88).padding(8) }.transition(.opacity) }
