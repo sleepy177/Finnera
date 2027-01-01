@@ -667,6 +667,9 @@ struct FreeJournalBoard: View {
     @State private var inkWidth: CGFloat = 4
     @State private var erasing = false
     @State private var penKind = 0
+    @State private var saveTask: Task<Void, Never>?
+    @State private var opacityEditor = false
+    @State private var opacityValue = 1.0
     @State private var guideX: CGFloat?
     @State private var guideY: CGFloat?
     @Environment(\.scenePhase) private var scenePhase
@@ -717,18 +720,16 @@ struct FreeJournalBoard: View {
                                 Button("缩小") { mutate(id) { $0.width = max(24, $0.width / 1.15); $0.height = max(24, $0.height / 1.15) } }.disabled(item.locked)
                                 Button("放大") { mutate(id) { $0.width = min(8000, $0.width * 1.15); $0.height = min(8000, $0.height * 1.15) } }.disabled(item.locked)
                                 Button("旋转") { mutate(id) { $0.angle += 15 } }.disabled(item.locked)
-                                Menu("透明度") {
-                                    ForEach([25, 50, 75, 100], id: \.self) { n in Button("\(n)%") { mutate(id) { $0.opacity = Double(n) / 100 } } }
-                                }.disabled(item.locked)
+                                Button("透明度") { opacityValue = item.opacity ?? 1; opacityEditor = true }.disabled(item.locked)
                                 if item.photo != nil {
                                     Menu("裁剪") {
                                         ForEach([100, 85, 70, 50], id: \.self) { n in Button("\(n)%") { mutate(id) { $0.crop = CGFloat(n) / 100 } } }
                                     }.disabled(item.locked)
                                 }
                                 Button(item.locked ? "解锁" : "锁定") { mutate(id) { $0.locked.toggle() } }
-                                Button("置顶") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { items.append(items.remove(at: i)) } }
+                                Button("置顶") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { let value = items.remove(at: i); items.append(value) } }
                                 Button("置底") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { let value = items.remove(at: i); items.insert(value, at: 0) } }
-                                Button("复制") { checkpoint(); var copy = item; copy.id = UUID(); copy.x += 24; copy.y += 24; items.append(copy); selected = copy.id }
+                                Button("复制") { checkpoint(); var copy = item; copy.id = UUID(); copy.group = nil; copy.x += 24; copy.y += 24; items.append(copy); selected = copy.id }
                                 Button("删除", role: .destructive) { checkpoint(); items.removeAll { $0.id == id }; selected = nil }.disabled(item.locked)
                             }.padding(12)
                         }.modifier(PaletteSurface())
@@ -761,6 +762,14 @@ struct FreeJournalBoard: View {
             .clipped()
             .simultaneousGesture(MagnifyGesture().updating($zoomDelta) { value, state, _ in if !drawingMode { state = value.magnification } }.onEnded { value in if !drawingMode { zoom = min(8, max(0.1, zoom * value.magnification)) } })
         }
+        .sheet(isPresented: $opacityEditor) {
+            VStack(spacing: 24) {
+                Text("透明度").font(.headline)
+                Slider(value: $opacityValue, in: 0...1)
+                Text("\(Int(opacityValue * 100))%").monospacedDigit()
+                Button("应用") { if let id = selected { mutate(id) { $0.opacity = opacityValue } }; opacityEditor = false }
+            }.padding(24).presentationDetents([.height(220)])
+        }
         .sheet(isPresented: $appPicker) { JournalAppPhotoPicker(recent: recent, limit: 100) { images in add(images); appPicker = false } }
         .sheet(isPresented: $systemPicker) { JournalPicker { images in add(images); systemPicker = false } }
         .alert("文字", isPresented: $textEditor) {
@@ -791,19 +800,19 @@ struct FreeJournalBoard: View {
             TextField("名称", text: $boardName)
             Button("保存") { save() }
         }
-        .onChange(of: items) { _ in save() }
+        .onChange(of: items) { _ in scheduleSave() }
         .onChange(of: inkData) { value in
             if !applyingHistory && value != lastInk { undo.append(FreeJournalSnapshot(items: items, ink: lastInk)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll() }
-            applyingHistory = false; lastInk = value; save()
+            applyingHistory = false; lastInk = value; scheduleSave()
         }
-        .onChange(of: zoom) { _ in save() }
-        .onChange(of: pan) { _ in save() }
+        .onChange(of: zoom) { _ in scheduleSave() }
+        .onChange(of: pan) { _ in scheduleSave() }
         .onChange(of: scenePhase) { if $0 != .active { save() } }
     }
     private func object(_ item: FreeJournalItem) -> some View {
         ZStack {
             if let data = item.photo {
-                FreeJournalPreview(id: item.id, data: data).scaleEffect(1 / max(0.5, item.crop ?? 1))
+                FreeJournalPreview(id: item.id, data: data, resolution: scale > 2 ? 3200 : scale < 0.6 ? 800 : 1600).scaleEffect(1 / max(0.5, item.crop ?? 1))
             } else {
                 Text(item.text).font(.system(size: 22 * scale)).multilineTextAlignment(.center)
             }
@@ -944,7 +953,16 @@ struct FreeJournalBoard: View {
             pan = record.pan; zoom = min(8, max(0.1, record.zoom)); undo = []; redo = []; selected = nil; history = false
         } catch { status = "恢复失败：" + error.localizedDescription; history = false }
     }
+    private func scheduleSave() {
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            save()
+        }
+    }
     private func save() {
+        saveTask?.cancel(); saveTask = nil
         guard dragStart == nil else { return }
         let destination = folder.appendingPathComponent(boardID.uuidString).appendingPathExtension("json")
         guard !items.isEmpty || !inkData.isEmpty || FileManager.default.fileExists(atPath: destination.path) else { return }
@@ -1015,9 +1033,10 @@ private struct FreeJournalInk: UIViewRepresentable {
 private struct FreeJournalPreview: View {
     let id: UUID
     let data: Data
+    var resolution = 1600
     @State private var preview: UIImage?
-    private static let cache: NSCache<NSUUID, UIImage> = {
-        let cache = NSCache<NSUUID, UIImage>()
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
         cache.totalCostLimit = 64 * 1024 * 1024
         return cache
     }()
@@ -1025,13 +1044,15 @@ private struct FreeJournalPreview: View {
         Group {
             if let preview { Image(uiImage: preview).resizable().scaledToFit() }
             else { Color.secondary.opacity(0.12) }
-        }.task(id: id) {
-            if let cached = Self.cache.object(forKey: id as NSUUID) { preview = cached; return }
+        }.task(id: "\(id.uuidString)-\(resolution)") {
+            let key = "\(id.uuidString)-\(resolution)" as NSString
+            if let cached = Self.cache.object(forKey: key) { preview = cached; return }
             let bytes = data
-            let result = await Task.detached(priority: .utility) { PrintFrame.thumbnail(bytes, limit: 1600) }.value
+            let limit = resolution
+            let result = await Task.detached(priority: .utility) { PrintFrame.thumbnail(bytes, limit: limit) }.value
             guard !Task.isCancelled, let result else { return }
             let image = UIImage(cgImage: result)
-            Self.cache.setObject(image, forKey: id as NSUUID, cost: result.bytesPerRow * result.height)
+            Self.cache.setObject(image, forKey: key, cost: result.bytesPerRow * result.height)
             preview = image
         }
     }
