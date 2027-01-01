@@ -80,6 +80,24 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var lastPreviewTime = 0.0
     private let previewDelivery = DispatchSemaphore(value: 1)
     @Published private(set) var filteredFrame: CGImage?
+    @Published private(set) var histogram: [CGFloat] = []
+    private var histogramEnabled = false
+    private var lastHistogramTime = 0.0
+    func setHistogramEnabled(_ enabled: Bool) { previewQueue.async { self.histogramEnabled = enabled } }
+    private func calculateHistogram(_ image: CIImage) -> [CGFloat]? {
+        let small = image.transformed(by: CGAffineTransform(scaleX: 64 / image.extent.width, y: 64 / image.extent.height))
+        var pixels = [UInt8](repeating: 0, count: 64 * 64 * 4)
+        pixels.withUnsafeMutableBytes { bytes in
+            if let base = bytes.baseAddress { previewContext.render(small, toBitmap: base, rowBytes: 64 * 4, bounds: CGRect(x: 0, y: 0, width: 64, height: 64), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()) }
+        }
+        var bins = [CGFloat](repeating: 0, count: 32)
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let luma = 0.2126 * Double(pixels[i]) + 0.7152 * Double(pixels[i+1]) + 0.0722 * Double(pixels[i+2])
+            bins[min(31, Int(luma) / 8)] += 1
+        }
+        let peak = max(1, bins.max() ?? 1)
+        return bins.map { $0 / peak }
+    }
     func updateLiveLook(_ look: Look, strength: Double, tone: Double, chroma: Double) {
         previewQueue.async { self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
     }
@@ -87,14 +105,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let now = CACurrentMediaTime()
         guard now - lastPreviewTime >= 1.0 / 24, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastPreviewTime = now
-        guard previewStrength > 0, previewLook != .natural || previewTone != 0 || previewChroma != 0 else { return }
+        let needsFilter = previewStrength > 0 && (previewLook != .natural || previewTone != 0 || previewChroma != 0)
+        guard needsFilter || histogramEnabled else { return }
         guard previewDelivery.wait(timeout: .now()) == .success else { return }
         let raw = CIImage(cvPixelBuffer: buffer)
         let scale = min(1, 960 / max(raw.extent.width, raw.extent.height))
         let small = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let image = previewLook.process(small, strength: previewStrength, tone: previewTone, chroma: previewChroma, preview: true)
-        guard let frame = previewContext.createCGImage(image, from: image.extent) else { previewDelivery.signal(); return }
-        DispatchQueue.main.async { self.filteredFrame = frame; self.previewDelivery.signal() }
+        let frame = needsFilter ? previewContext.createCGImage(image, from: image.extent) : nil
+        var bins: [CGFloat]?
+        if histogramEnabled && now - lastHistogramTime >= 0.2 { lastHistogramTime = now; bins = calculateHistogram(image) }
+        let values = bins
+        DispatchQueue.main.async { if let frame = frame { self.filteredFrame = frame }; if let values = values { self.histogram = values }; self.previewDelivery.signal() }
     }
     private func configurePreviewConnection() {
         guard let c = videoOutput.connection(with: .video) else { return }
@@ -569,6 +591,7 @@ struct CameraScreen: View {
     @State private var bodyStyle = CameraBody.modern
     @State private var showBodies = false
     @State private var grid = false
+    @State private var showHistogram = false
     @State private var selectedRatio: CGFloat? = nil
     private var effectiveRatio: CGFloat? { selectedRatio ?? (bodyStyle == .modern ? nil : bodyStyle.ratio) }
     @AppStorage("finnera.onboarding.completed") private var tutorialDone = false
@@ -729,6 +752,13 @@ struct CameraScreen: View {
                             .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy || !camera.unsaved)
                     }
                 }.padding(8) }
+                if showHistogram && !dual {
+                    HStack(spacing: 1) {
+                        ForEach(Array(camera.histogram.enumerated()), id: \.offset) { item in
+                            Rectangle().fill(.white.opacity(0.85)).frame(width: 3, height: max(1, item.element * 44))
+                        }
+                    }.frame(height: 48, alignment: .bottom).padding(8).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12)).frame(maxWidth: .infinity, alignment: .leading).accessibilityLabel("实时亮度直方图")
+                }
                 Spacer()
                 if !camera.message.isEmpty { Text(camera.message).padding(10).background(.regularMaterial, in: Capsule()) }
                 if showDial {
@@ -883,6 +913,7 @@ struct CameraScreen: View {
                 VStack(spacing: 12) {
                     Text("相机收藏").font(.title2.bold()).padding()
                     Toggle("构图网格", isOn: $grid)
+                    Toggle("实时亮度直方图", isOn: $showHistogram).onChange(of: showHistogram) { camera.setHistogramEnabled($0) }
                     Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
                         Button {
