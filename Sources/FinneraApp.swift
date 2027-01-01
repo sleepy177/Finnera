@@ -1602,23 +1602,8 @@ struct CameraScreen: View {
                     }
                 }.padding(16).frame(maxWidth: 560)
             }.modifier(SoftCameraEdges())
-        }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true; camera.start() }) {
-            VStack(spacing: 24) {
-                HStack { Spacer(); Button("跳过") { tutorialDone = true; showTutorial = false }.modifier(CameraButton()) }
-                TabView(selection: $tutorialPage) {
-                    ForEach(0..<4) { index in
-                        VStack(spacing: 20) {
-                            Image(systemName: ["camera.aperture", "camera", "square.grid.3x3", "slider.horizontal.3"][index]).font(.system(size: 64, weight: .light))
-                            Text(["欢迎使用 Finnera", "选择你的相机", "打造自己的色彩", "掌控摄影参数"][index]).font(.largeTitle.bold())
-                            Text(["拍摄与处理均在设备上完成。", "切换 CCD、胶片、人像与原生模式。双指捏合变焦。", "拖动二维调色盘调整影调和色彩。", "通过专业面板调节设备支持的曝光、ISO、快门和对焦。"][index]).multilineTextAlignment(.center)
-                        }.padding(24).tag(index)
-                    }
-                }.tabViewStyle(.page)
-                Button(tutorialPage == 3 ? "开始拍摄" : "下一步") {
-                    if tutorialPage == 3 { tutorialDone = true; showTutorial = false }
-                    else { withAnimation(motion) { tutorialPage += 1 } }
-                }.modifier(CameraButton())
-            }.padding(24).preferredColorScheme(.dark)
+        }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true; if scenePhase == .active && !dual { camera.start() } }) {
+            FinneraTutorial(page:$tutorialPage) { tutorialDone = true; showTutorial = false }
         }.onChange(of: showHistogram) { camera.setHistogramEnabled($0) }.onChange(of: showLevel) { enabled in if enabled && scenePhase == .active { level.start() } else { level.stop() } }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: dualCapture.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if showLevel { level.start() }; if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { level.stop(); cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
             if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
             else if phase == .active { if showLevel { level.start() }; if tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() } }
@@ -1916,6 +1901,69 @@ private struct PhotoLocationCard: View {
             if let marks = try? await CLGeocoder().reverseGeocodeLocation(location), let mark = marks.first {
                 place = [mark.name,mark.locality,mark.administrativeArea,mark.country].compactMap{$0}.joined(separator:" · ")
             }
+        }
+    }
+}
+
+private struct FinneraTutorial: View {
+    @Binding var page: Int
+    let finish: () -> Void
+    @State private var sampleLook = 0
+    @State private var sampleZoom = 1.0
+    @State private var sampleNote = ""
+    @State private var sampleLive = false
+    @State private var sampleDual = false
+    @State private var sampleExposure = 0.0
+    private let titles = ["欢迎使用 Finnera","开始拍摄","摄影风格","专业控制","双摄构图","实况照片","影像手账","照片信息与隐私"]
+    private let icons = ["camera.aperture","camera","camera.filters","slider.horizontal.3","rectangle.on.rectangle","livephoto","pencil.and.outline","info.circle"]
+    private let details = ["在设备上完成拍摄与创作。","切换照片与录像，点击取景对焦，捏合或选择焦段。","点击摄影风格展开分类，长按收藏；精细调色可调整强度、影调和色彩。","在专业面板调节设备支持的 ISO、快门、曝光、对焦与白平衡。","支持的设备可开启双摄，拖动、捏合小窗，双击交换主副画面。","支持的拍摄配置可开启实况照片；开启后部分风格和画幅不可用。","拍摄后打开照片预览，进入影像手账，添加手写、文字、装饰与拼贴，再独立保存。","点击照片信息按钮查看机型、摄影参数和位置。定位默认关闭，可在设置中授权。"]
+    var body: some View {
+        VStack(spacing:16) {
+            HStack { Text("\(page+1) / \(titles.count)").font(.caption.monospacedDigit()).foregroundColor(.secondary); Spacer(); Button("跳过",action:finish).modifier(CameraButton()) }
+            ProgressView(value:Double(page+1),total:Double(titles.count))
+            TabView(selection:$page) {
+                ForEach(titles.indices,id:\.self) { index in
+                    ScrollView {
+                        VStack(spacing:20) {
+                            Image(systemName:icons[index]).font(.system(size:52,weight:.light)).frame(height:72)
+                            Text(titles[index]).font(.title.bold()).multilineTextAlignment(.center)
+                            Text(details[index]).font(.body).multilineTextAlignment(.center).foregroundColor(.secondary)
+                            demo(index)
+                        }.frame(maxWidth:440).padding(16).frame(maxWidth:.infinity)
+                    }.tag(index)
+                }
+            }.tabViewStyle(.page(indexDisplayMode:.never))
+            HStack {
+                if page > 0 { Button("上一步") { withAnimation { page -= 1 } }.modifier(CameraButton()) }
+                Spacer()
+                Button(page == titles.count-1 ? "开始拍摄" : "下一步") {
+                    if page == titles.count-1 { finish() } else { withAnimation { page += 1 } }
+                }.modifier(CameraButton())
+            }
+        }.padding(24).preferredColorScheme(.dark)
+    }
+    @ViewBuilder private func demo(_ index:Int) -> some View {
+        switch index {
+        case 1:
+            VStack { Text(String(format:"%.1f×",sampleZoom)).font(.title.monospacedDigit()); Slider(value:$sampleZoom,in:1...5); Text("试试调整焦段").font(.caption) }.padding().modifier(PaletteSurface())
+        case 2:
+            VStack {
+                RoundedRectangle(cornerRadius:18).fill([Color.gray,Color.orange,Color.teal,Color.pink][sampleLook]).frame(height:100).overlay(Image(systemName:"mountain.2").font(.largeTitle))
+                Picker("风格示意",selection:$sampleLook) { ForEach(0..<4) { i in Text(["原色","胶片","CCD","人像"][i]).tag(i) } }.pickerStyle(.segmented)
+                Text("示意色块，并非真实滤镜样张").font(.caption)
+            }.padding().modifier(PaletteSurface())
+        case 3:
+            VStack { Text(String(format:"EV %+.1f",sampleExposure)).monospacedDigit(); Slider(value:$sampleExposure,in:-2...2); Text("试试调整曝光补偿").font(.caption) }.padding().modifier(PaletteSurface())
+        case 4:
+            VStack { ZStack(alignment:sampleDual ? .bottomLeading : .topTrailing) { RoundedRectangle(cornerRadius:16).fill(Color.gray.opacity(0.3)); RoundedRectangle(cornerRadius:10).fill(Color.gray).frame(width:70,height:90).padding(8) }.frame(height:160); Button("交换画面示意") { withAnimation { sampleDual.toggle() } }.modifier(CameraButton()) }
+        case 5:
+            Toggle("实况开关示意",isOn:$sampleLive).padding().modifier(PaletteSurface())
+        case 6:
+            VStack { TextField("试写一句笔记",text:$sampleNote).textFieldStyle(.roundedBorder); ZStack { RoundedRectangle(cornerRadius:12).fill(Color.gray.opacity(0.3)); Text(sampleNote.isEmpty ? "今天的记忆" : sampleNote).font(.custom("Noteworthy-Bold",size:22)) }.frame(height:100) }.padding().modifier(PaletteSurface())
+        case 7:
+            Label("定位需主动授权",systemImage:"location.slash").padding().modifier(PaletteSurface())
+        default:
+            EmptyView()
         }
     }
 }
