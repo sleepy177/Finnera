@@ -442,7 +442,7 @@ struct CameraScreen: View {
                 if let data = camera.editSource {
                     DevelopView(original: data, recipe: camera.recipe) { settings in
                         showOriginal = false
-                        camera.develop(settings)
+                        try await camera.develop(settings)
                     }
                 }
             }.confirmationDialog("放弃这张照片？", isPresented: $confirmDiscard, titleVisibility: .visible) {

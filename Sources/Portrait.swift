@@ -2,12 +2,6 @@ import Vision
 import CoreImage
 import QuartzCore
 
-struct PortraitSettings: Codable, Equatable {
-    var skin = 0.0
-    var blur = 0.0
-    var enabled: Bool { skin > 0 || blur > 0 }
-}
-
 // One instance per serial processing queue. Cache only normalized geometry and
 // the small segmentation buffer, never a full camera frame.
 final class PortraitRenderer {

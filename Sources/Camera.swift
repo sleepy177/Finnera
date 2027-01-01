@@ -427,31 +427,27 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var exportedID: String?
     private var systemWriteSucceeded = false
 
-    func develop(_ settings: Recipe) {
-        guard canEdit, let original, let source = editSource else { return }
+    @MainActor func develop(_ settings: Recipe) async throws {
+        guard canEdit, let original, let source = editSource else { throw DevelopFailure.unavailable }
         busy = true
-        let old = draft
-        Task { @MainActor in
-            defer { busy = false }
-            guard let output = await Task.detached(priority: .userInitiated, operation: { settings.render(source) }).value else {
-                message = "处理失败，已保留原片"; return
-            }
-            do {
-                if let old {
-                    draft = try await MediaStore.shared.edit(old, image: output, recipe: PropertyListEncoder().encode(settings))
-                } else {
-                    var packet = try makePacket(output, original: original)
-                    packet.recipe = try PropertyListEncoder().encode(settings)
-                    draft = try await MediaStore.shared.create(packet)
-                }
-                recipe = settings
-                photo = output
-                unsaved = true
-                systemWriteSucceeded = false
-                exportedID = nil
-                message = "已更新照片草稿"
-            } catch { message = error.localizedDescription }
+        defer { busy = false }
+        guard let output = await Task.detached(priority: .userInitiated, operation: { settings.render(source) }).value else {
+            throw DevelopFailure.rendering
         }
+        let encoded = try PropertyListEncoder().encode(settings)
+        if let old = draft {
+            draft = try await MediaStore.shared.edit(old, image: output, recipe: encoded)
+        } else {
+            var packet = try makePacket(output, original: original)
+            packet.recipe = encoded
+            draft = try await MediaStore.shared.create(packet)
+        }
+        recipe = settings
+        photo = output
+        unsaved = true
+        systemWriteSucceeded = false
+        exportedID = nil
+        message = "已更新照片草稿"
     }
     override init() {
         super.init()
