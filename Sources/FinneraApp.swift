@@ -2802,15 +2802,19 @@ private struct FinneraTutorial: View {
     let selectedStrength: Double
     let selectedTone: Double
     let selectedChroma: Double
+    @State private var sampleTone = 0.0
+    @State private var sampleChroma = 0.0
+    @State private var sampleStrength = 1.0
+    @State private var sampleBody = CameraBody.modern
     @State private var sampleLook = 0
     @State private var sampleZoom = 1.0
     @State private var sampleNote = ""
     @State private var sampleLive = false
     @State private var sampleDual = false
     @State private var sampleExposure = 0.0
-    private let titles = ["欢迎使用 Finnera","开始拍摄","摄影风格","专业控制","双摄构图","实况照片","影像手账","照片信息与隐私"]
-    private let icons = ["camera.aperture","camera","camera.filters","slider.horizontal.3","rectangle.on.rectangle","livephoto","pencil.and.outline","info.circle"]
-    private let details = ["在设备上完成拍摄与创作。","切换照片与录像，点击取景对焦，捏合或选择焦段。","点击摄影风格展开分类，长按收藏；精细调色可调整强度、影调和色彩。","在专业面板调节设备支持的 ISO、快门、曝光、对焦与白平衡。","支持的设备可开启双摄，拖动、捏合小窗，双击交换主副画面。","支持的拍摄配置可开启实况照片；开启后部分风格和画幅不可用。","拍摄后打开照片预览，进入影像手账，添加手写、文字、装饰与拼贴，再独立保存。","点击照片信息按钮查看机型、摄影参数和位置。定位默认关闭，可在设置中授权。"]
+    private let titles = ["欢迎使用 Finnera","取景与变焦","摄影风格与调色盘","对焦与曝光","双摄构图","实况照片","影像手账","照片信息与隐私","特殊相机","照片与录像"]
+    private let icons = ["camera.aperture","camera","camera.filters","slider.horizontal.3","rectangle.on.rectangle","livephoto","pencil.and.outline","info.circle","camera.aperture","photo.on.rectangle"]
+    private let details = ["在设备上完成拍摄与创作。","切换照片与录像，点击取景对焦，捏合或选择焦段。","点击摄影风格展开分类，长按收藏；精细调色可调整强度、影调和色彩。","在专业面板调节设备支持的 ISO、快门、曝光、对焦与白平衡。","支持的设备可开启双摄，拖动、捏合小窗，双击交换主副画面。","支持的拍摄配置可开启实况照片；开启后部分风格和画幅不可用。","拍摄后打开照片预览，进入影像手账，添加手写、文字、装饰与拼贴，再独立保存。","点击照片信息按钮查看机型、摄影参数和位置。定位默认关闭，可在设置中授权。","点击顶部相机型号选择原生、CCD、胶片或人像相机。特殊机身具有独立布局。","底部选择照片或录像，中央快门拍摄，左下角查看照片，右下角切换镜头。"]
     var body: some View {
         VStack(spacing:16) {
             HStack { Text("\(page+1) / \(titles.count)").font(.caption.monospacedDigit()).foregroundColor(.secondary); Spacer(); Button("跳过") { endPractice(); finish() }.modifier(CameraButton()) }
@@ -2835,19 +2839,27 @@ private struct FinneraTutorial: View {
                 }.modifier(CameraButton())
             }
         }.padding(24).preferredColorScheme(.dark)
+        .onDisappear { endPractice() }
+        .onChange(of: sampleTone) { _ in refreshPracticeGrade() }
+        .onChange(of: sampleChroma) { _ in refreshPracticeGrade() }
+        .onChange(of: sampleStrength) { _ in refreshPracticeGrade() }
         .onChange(of:page) { value in
             Feedback.selection()
             endPractice()
         }
         .onChange(of:sampleZoom) { value in if practiceCamera && page == 1 { camera.setZoom(CGFloat(value),animated:false) } }
         .onChange(of:sampleExposure) { value in if practiceCamera && page == 3 { camera.applyBias(Float(value)) } }
-        .onChange(of:sampleLook) { value in if practiceCamera && page == 2 { camera.updateLiveLook([.natural,.film,.ccd,.portrait][value],strength:1,tone:0,chroma:0); Feedback.selection() } }
+        .onChange(of:sampleLook) { value in if practiceCamera && page == 2 { refreshPracticeGrade(); Feedback.selection() } }
+    }
+    private func refreshPracticeGrade() {
+        guard practiceCamera, page == 2 else { return }
+        camera.updateLiveLook([.natural,.film,.ccd,.portrait][sampleLook], strength: sampleStrength, tone: sampleTone, chroma: sampleChroma)
     }
     private func beginPractice() {
         originalZoom = camera.zoom; originalBias = camera.exposureBias
         sampleZoom = Double(camera.zoom); sampleExposure = Double(camera.exposureBias)
         practiceCamera = true; camera.start()
-        if page == 2 { camera.updateLiveLook([.natural,.film,.ccd,.portrait][sampleLook],strength:1,tone:0,chroma:0) }
+        refreshPracticeGrade()
     }
     private func endPractice() {
         if practiceCamera {
@@ -2859,7 +2871,7 @@ private struct FinneraTutorial: View {
     }
     private var practicePreview: some View {
         CameraPreview(session:camera.session,onFocus:{ camera.focusAt($0) },device:camera.activeDevice,onRotation:{ camera.updateCaptureAngle($0) },onPreviewRotation:{ camera.updatePreviewAngle($0) })
-            .overlay { if page == 2 && sampleLook != 0, let frame = camera.filteredFrame { Image(decorative:frame,scale:1).resizable().scaledToFill().allowsHitTesting(false) } }
+            .overlay { if page == 2, let frame = camera.filteredFrame { Image(decorative:frame,scale:1).resizable().scaledToFill().allowsHitTesting(false) } }
             .frame(height:180).clipped().clipShape(RoundedRectangle(cornerRadius:18))
     }
     @ViewBuilder private func demo(_ index:Int) -> some View {
@@ -2876,6 +2888,7 @@ private struct FinneraTutorial: View {
             VStack {
                 if practiceCamera { practicePreview } else { Button("开启实时滤镜对比") { beginPractice() }.modifier(CameraButton()) }
                 Picker("风格示意",selection:$sampleLook) { ForEach(0..<4) { i in Text(["原色","胶片","CCD","人像"][i]).tag(i) } }.pickerStyle(.segmented)
+                FinneraColorFineTune(tone: $sampleTone, chroma: $sampleChroma, strength: $sampleStrength, compact: true)
                 Text("使用真实取景与相机滤镜，不拍摄或保存照片").font(.caption)
             }.padding().modifier(PaletteSurface())
         case 3:
@@ -2888,6 +2901,19 @@ private struct FinneraTutorial: View {
             VStack { TextField("试写一句笔记",text:$sampleNote).textFieldStyle(.roundedBorder); ZStack { RoundedRectangle(cornerRadius:12).fill(Color.gray.opacity(0.3)); Text(sampleNote.isEmpty ? "今天的记忆" : sampleNote).font(.custom("Noteworthy-Bold",size:22)); JournalCanvas(canvas:practiceCanvas) }.frame(height:150).onAppear { practiceCanvas.tool = PKInkingTool(.pen,color:.white,width:4) }; Button("清除练习笔迹") { practiceCanvas.drawing = PKDrawing() } }.padding().modifier(PaletteSurface())
         case 7:
             Label("定位需主动授权",systemImage:"location.slash").padding().modifier(PaletteSurface())
+        case 8:
+            VStack {
+                ForEach(CameraBody.allCases, id: \.self) { item in
+                    Button { sampleBody = item } label: {
+                        HStack { Text(item.rawValue).monospaced(); Text(item.title); Spacer(); if sampleBody == item { Image(systemName: "checkmark.circle.fill") } }
+                            .frame(minHeight: 44)
+                    }.buttonStyle(.plain)
+                }
+                Text("此处仅练习选择，不改变正式相机设置").font(.caption)
+            }.padding().modifier(PaletteSurface())
+        case 9:
+            Label("照片与录像使用底部模式选择器", systemImage: "camera")
+            Label("拍摄后可查看、编辑或保存", systemImage: "photo")
         default:
             EmptyView()
         }
