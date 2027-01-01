@@ -47,19 +47,68 @@ enum Look: String, CaseIterable {
     func process(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool = false) -> CIImage {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return raw }
         if let base = stockBase {
+            let profiles: [(Float, Float, Float, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                (0.92, 0.94, 0.01, 450, 3, 0.03, 0.02),
+                (1.08, 1.04, 0.01, -650, 4, 0.015, 0.04),
+                (0.88, 0.87, 0.02, -180, 2, 0.05, 0.06),
+                (1.24, 1.14, 0, 100, -2, 0.005, 0.025),
+                (1.02, 1.01, 0, 250, 0, 0.02, 0.03),
+                (0.84, 1.08, -0.02, -450, 5, 0.03, 0.08),
+                (0.77, 1.12, -0.025, 800, -7, 0.025, 0.09),
+                (0, 1.12, 0, 0, 0, 0.01, 0.02),
+                (0, 1.25, -0.01, 0, 0, 0.035, 0.04),
+                (1.3, 1.22, -0.01, 150, -3, 0, 0.01),
+                (0.91, 1.16, 0, 950, -6, 0.005, 0.01),
+                (0.88, 1.06, 0.015, -350, 12, 0.01, 0.025),
+                (0.78, 1.25, 0.035, 100, 0, 0, 0.005),
+                (0.95, 1.13, -0.01, 700, -14, 0.01, 0.01),
+                (1.12, 1.1, 0.01, -850, 3, 0.005, 0.02),
+                (1.03, 1.18, 0, 0, 0, 0, 0.01),
+                (0.72, 1.26, -0.035, 450, 5, 0.025, 0.04),
+                (0.81, 0.93, 0.02, -200, 7, 0.045, 0.03),
+                (0.83, 0.85, 0.025, -450, 4, 0.045, 0.055),
+                (0.92, 0.92, 0.035, 400, 2, 0.025, 0.045),
+                (1.04, 0.94, 0.015, -700, 3, 0.025, 0.03),
+                (0.87, 0.96, 0.015, 650, 4, 0.02, 0.04),
+                (0.75, 0.82, 0.025, 150, 5, 0.06, 0.07),
+                (1, 0.98, 0, 0, 0, 0.01, 0.02),
+                (0.82, 1.08, -0.015, 1050, -4, 0.025, 0.07),
+                (0.91, 1.16, -0.01, 500, -8, 0.015, 0.04),
+                (0.69, 1.24, -0.045, 100, 2, 0.015, 0.035),
+                (0.95, 1.03, 0.005, -250, 0, 0.025, 0.05),
+                (0.78, 1.18, -0.035, 850, 6, 0.025, 0.06),
+                (0, 1.28, -0.015, 0, 0, 0.025, 0.03),
+                (0.76, 0.89, 0.015, -400, 5, 0.065, 0.055),
+                (0.94, 1.1, -0.02, -650, 8, 0.03, 0.06),
+                (1.18, 1.07, -0.01, 150, -12, 0.005, 0.02),
+                (1.15, 1.04, 0.015, 650, -5, 0.01, 0.035),
+                (0.75, 1.01, 0.04, 450, 0, 0.01, 0.055),
+                (1.14, 1.13, 0.005, -850, 4, 0.005, 0.025),
+                (1.05, 0.94, 0.02, -400, 2, 0.025, 0.05),
+                (1.22, 1.08, -0.01, -950, 10, 0.02, 0.045)
+            ]
             let index = stockIndex - 12
+            guard profiles.indices.contains(index) else { return raw }
+            let p = profiles[index]
             let a = Float(min(max(strength,0),1))
             let result = base.process(raw, strength: strength, tone: tone, chroma: chroma, preview: preview)
             let grade = CIFilter.colorControls()
             grade.inputImage = result
-            grade.saturation = 1 + Float((index * 7 % 11) - 5) * 0.055 * a
-            grade.contrast = 1 + Float((index * 3 % 9) - 4) * 0.045 * a
-            grade.brightness = Float((index * 5 % 7) - 3) * 0.009 * a
+            grade.saturation = 1 + (p.0 - 1) * a
+            grade.contrast = 1 + (p.1 - 1) * a
+            grade.brightness = p.2 * a
             let balance = CIFilter.temperatureAndTint()
             balance.inputImage = grade.outputImage ?? result
             balance.neutral = CIVector(x:6500,y:0)
-            balance.targetNeutral = CIVector(x:6500 + CGFloat((index * 11 % 13)-6)*120*CGFloat(a),y:CGFloat((index * 3 % 7)-3)*2*CGFloat(a))
-            return (balance.outputImage ?? result).cropped(to:raw.extent)
+            balance.targetNeutral = CIVector(x:6500 + p.3*CGFloat(a),y:p.4*CGFloat(a))
+            let curve = CIFilter.toneCurve()
+            curve.inputImage = balance.outputImage ?? result
+            curve.point0 = CGPoint(x:0,y:p.5*CGFloat(a))
+            curve.point1 = CGPoint(x:0.25,y:0.25+p.5*CGFloat(a)*0.5)
+            curve.point2 = CGPoint(x:0.5,y:0.5)
+            curve.point3 = CGPoint(x:0.75,y:0.75-p.6*CGFloat(a)*0.4)
+            curve.point4 = CGPoint(x:1,y:1-p.6*CGFloat(a))
+            return (curve.outputImage ?? result).cropped(to:raw.extent)
         }
         let extent = raw.extent
         let amount = Float(min(max(strength, 0), 1))
