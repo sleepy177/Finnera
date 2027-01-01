@@ -75,6 +75,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     private var captureRatio: CGFloat?
     @Published var unsaved = false
     @Published var front = false
+    @Published var activeDevice: AVCaptureDevice?
+    private var captureAngle: CGFloat = 0
+    func updateCaptureAngle(_ angle: CGFloat) { queue.async { self.captureAngle = angle } }
     @Published var switching = false
     @Published var original: Data?
     @Published var flash = false
@@ -195,6 +198,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
                     self.session.addOutput(self.output)
                     self.configureZoom(device)
                     self.configurePro(device)
+                    DispatchQueue.main.async { self.activeDevice = device }
                 }
                 if !self.session.isRunning { self.session.startRunning() }
                 let running = self.session.isRunning
@@ -210,6 +214,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
         let useFlash = flash
         queue.async {
             self.look = look; self.strength = strength; self.tone = tone; self.chroma = chroma; self.captureRatio = ratio
+            if #available(iOS 17.0, *), let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
             let settings = AVCapturePhotoSettings()
             if useFlash && self.output.supportedFlashModes.contains(.on) { settings.flashMode = .on }
             self.output.capturePhoto(with: settings, delegate: self)
@@ -251,7 +256,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
             self.session.addInput(new); self.input = new
             self.session.commitConfiguration()
             self.configureZoom(d); self.configurePro(d)
-            DispatchQueue.main.async { self.front = next == .front; self.flash = false; self.manualExposure = false }
+            DispatchQueue.main.async { self.front = next == .front; self.flash = false; self.manualExposure = false; self.activeDevice = d }
         }
     }
     func focusAt(_ point: CGPoint) {
@@ -287,9 +292,14 @@ final class PreviewView: UIView {
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
     let onFocus: (CGPoint) -> Void
+    let device: AVCaptureDevice?
+    let onRotation: (CGFloat) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(onFocus) }
     final class Coordinator: NSObject {
         var action: (CGPoint) -> Void
+        var rotation: AnyObject?
+        var observations: [NSKeyValueObservation] = []
+        weak var monitoredDevice: AVCaptureDevice?
         init(_ action: @escaping (CGPoint) -> Void) { self.action = action }
         @objc func tap(_ gesture: UITapGestureRecognizer) {
             guard let v = gesture.view as? PreviewView else { return }
@@ -303,7 +313,26 @@ struct CameraPreview: UIViewRepresentable {
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:))))
         return view
     }
-    func updateUIView(_ view: PreviewView, context: Context) {}
+    func updateUIView(_ view: PreviewView, context: Context) {
+        if #available(iOS 17.0, *), let device = device, context.coordinator.monitoredDevice !== device {
+            let c = context.coordinator
+            c.monitoredDevice = device
+            c.observations.removeAll()
+            let rotation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: view.preview)
+            c.rotation = rotation
+            c.observations = [
+                rotation.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak view] coordinator, _ in
+                    DispatchQueue.main.async {
+                        let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+                        if let connection = view?.preview.connection, connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+                    }
+                },
+                rotation.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.initial, .new]) { coordinator, _ in
+                    onRotation(coordinator.videoRotationAngleForHorizonLevelCapture)
+                }
+            ]
+        }
+    }
 }
 
 enum CameraBody: String, CaseIterable {
@@ -434,7 +463,7 @@ struct CameraScreen: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            CameraPreview(session: camera.session, onFocus: camera.focusAt).ignoresSafeArea()
+            CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle).ignoresSafeArea()
                 .gesture(MagnificationGesture().onChanged { value in
                     if pinchStart == nil { pinchStart = camera.zoom }
                     camera.setZoom((pinchStart ?? 1) * value, animated: false)
