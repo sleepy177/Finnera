@@ -1,7 +1,7 @@
 import AVFoundation
 import CoreImage
 
-// All operations, including audio delivery, are serialized on Camera.previewQueue.
+// Each capture session delivers video and audio on a single serial queue.
 final class MovieRecorder {
     private let writer: AVAssetWriter
     private let codec: AVVideoCodecType
@@ -13,6 +13,9 @@ final class MovieRecorder {
     private var last: CMTime?
     private var skipped = CMTime.zero
     private var resuming = false
+    private var frameDuration = CMTime(value: 1, timescale: 30)
+    private var audioEnd: CMTime?
+    private var lastAudio: CMTime?
     var paused = false {
         didSet { if oldValue && !paused && last != nil { resuming = true } }
     }
@@ -63,19 +66,25 @@ final class MovieRecorder {
         first = time
     }
 
-    func append(_ image: CIImage, time: CMTime, context: CIContext) throws {
-        guard !paused, time.isNumeric else { return }
+    @discardableResult
+    func append(_ image: CIImage, time: CMTime, context: CIContext) throws -> CIImage? {
+        guard !paused, time.isNumeric else { return nil }
         if first == nil { try begin(image, time: time) }
         guard writer.status == .writing, let adaptor, let pool = adaptor.pixelBufferPool else {
             throw writer.error ?? Failure.write
         }
-        guard adaptor.assetWriterInput.isReadyForMoreMediaData else { return }
+        guard adaptor.assetWriterInput.isReadyForMoreMediaData else { return nil }
         if resuming, let last {
-            skipped = CMTimeMaximum(skipped, time - last - CMTime(value: 1, timescale: 30))
+            let next = CMTimeMaximum(last + frameDuration, audioEnd ?? last)
+            skipped = CMTimeMaximum(skipped, time - next)
             resuming = false
         }
         let stamp = time - skipped
-        if let last, stamp <= last { return }
+        if let last {
+            guard stamp > last else { return nil }
+            let delta = stamp - last
+            if delta.seconds > 0 && delta.seconds < 0.1 { frameDuration = delta }
+        }
         var destination: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &destination) == kCVReturnSuccess,
               let destination else { throw Failure.write }
@@ -88,12 +97,16 @@ final class MovieRecorder {
                        to: destination, bounds: bounds, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
         guard adaptor.append(destination, withPresentationTime: stamp) else { throw writer.error ?? Failure.write }
         last = stamp
+        // Reuse the rendered pool surface instead of re-evaluating the entire
+        // filter graph when a preview is due on this same frame.
+        return CIImage(cvPixelBuffer: destination)
     }
 
     func appendAudio(_ sample: CMSampleBuffer) throws {
         guard !paused, !resuming, let first, let audio, audio.isReadyForMoreMediaData else { return }
         let stamp = CMSampleBufferGetPresentationTimeStamp(sample) - skipped
         guard stamp >= first else { return }
+        if let lastAudio, stamp <= lastAudio { return }
         var timing = CMSampleTimingInfo()
         var copy: CMSampleBuffer?
         guard CMSampleBufferGetSampleTimingInfo(sample, at: 0, timingInfoOut: &timing) == noErr else { throw Failure.write }
@@ -102,6 +115,9 @@ final class MovieRecorder {
         guard CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sample, sampleTimingEntryCount: 1,
               sampleTimingArray: &timing, sampleBufferOut: &copy) == noErr, let copy, audio.append(copy)
         else { throw writer.error ?? Failure.write }
+        lastAudio = stamp
+        let length = CMSampleBufferGetDuration(sample)
+        audioEnd = length.isNumeric ? stamp + length : stamp
     }
 
     func finish(_ completion: @escaping (Error?) -> Void) {

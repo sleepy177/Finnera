@@ -554,10 +554,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         var recorded: CIImage?
         if let recorder, !recorder.paused {
             let image = previewLook.process(portraitRenderer.render(raw, settings: previewPortrait, live: true), strength: previewStrength, tone: previewTone, chroma: previewChroma)
-            recorded = image
             do {
                 let previous = Int(recorder.elapsed)
-                try recorder.append(image, time: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), context: previewContext)
+                recorded = try recorder.append(image, time: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), context: previewContext)
                 let seconds = Int(recorder.elapsed)
                 if seconds != previous { DispatchQueue.main.async { self.movieSeconds = seconds } }
             } catch { finishStream(error.localizedDescription) }
@@ -1717,7 +1716,13 @@ struct CameraScreen: View {
     private func captureDock(vertical: Bool) -> some View {
         AnyCameraStack(vertical: vertical) {
             if let image = camera.thumbnail {
-                        Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { if !camera.recording && !dualCapture.recording && !camera.busy { cancelCountdown(); showPhoto = true } }.accessibilityLabel("查看照片")
+                        Button {
+                            cancelCountdown(); showOriginal = false; showPhoto = true
+                        } label: {
+                            Image(decorative: image, scale: 1).resizable().scaledToFill()
+                                .frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12))
+                        }.buttonStyle(.plain).disabled(camera.recording || dualCapture.recording || camera.busy)
+                            .accessibilityLabel("查看照片")
                             .modifier(PhotoOrigin(space: origin))
                     } else {
                         Button { showLibrary = true } label: { Image(systemName: "photo.on.rectangle").frame(width: 44, height: 44) }
@@ -1727,7 +1732,7 @@ struct CameraScreen: View {
                     Spacer(minLength: 8)
                     Button { if dual { if videoMode { if camera.pendingMovie == nil { dualCapture.view?.toggleMovie(hevc: camera.hevc) } else { camera.message = "请先保存上一段录像" } } else if !camera.unsaved { dualCapture.view?.takePhoto() } else { camera.message = "请先处理上一张照片" } } else if videoMode { camera.toggleRecording() } else { triggerShutter() } } label: {
                         Circle().fill(videoMode ? Color.red : bodyStyle.accent).frame(width: 62, height: 62).overlay { if camera.recording || dualCapture.recording { RoundedRectangle(cornerRadius: 5).fill(.white).frame(width: 24, height: 24) } }.padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
-                    }.buttonStyle(ShutterMotion()).disabled((dual ? !dualCapture.ready || dualCapture.busy : !camera.ready) || camera.busy || dualChanging).accessibilityLabel(videoMode ? (camera.recording ? "停止录像" : "开始录像") : "拍照")
+                    }.buttonStyle(ShutterMotion()).disabled((dual ? !dualCapture.ready || dualCapture.busy : !camera.ready) || camera.busy || dualChanging).accessibilityLabel(videoMode ? ((camera.recording || dualCapture.recording) ? "停止录像" : "开始录像") : "拍照")
                     Spacer(minLength: 8)
                     Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching || camera.recording || dual || dualChanging).accessibilityLabel("切换摄像头")
                 
@@ -1874,8 +1879,8 @@ struct CameraScreen: View {
                             }
                         }.padding(4)
                     }
-                }.padding(8).modifier(PaletteSurface())
-                    .transition(.scale(scale:0.96,anchor:.bottom).combined(with:.opacity))
+                }.fixedSize(horizontal: false, vertical: true).padding(8).modifier(PaletteSurface())
+                    .transition(reduceMotion ? .opacity : .scale(scale:0.96,anchor:.bottom).combined(with:.opacity))
     }
 
     private var zoomStops: some View {
@@ -2029,7 +2034,7 @@ struct CameraScreen: View {
                         Button { camera.save() } label: { Image(systemName: "square.and.arrow.down") }
                             .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy || !camera.unsaved)
                     }
-                }.padding(8) }
+                }.padding(8).modifier(CameraGlassGroup()) }.fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder private var captureStatus: some View {
@@ -2076,17 +2081,17 @@ struct CameraScreen: View {
                 if !dual && !(sideControls && (showPro || showPalette || showDial)) { zoomStops }
                 if showPro {
                     FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
-                        .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 if showPalette && showColorFineTune {
                     if sideControls { Button("返回风格") { showColorFineTune = false } }
                     FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: sideControls)
-                        .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 if showPalette && !camera.liveEnabled && !(sideControls && showColorFineTune) {
                 lookPalette
                 }
-                if camera.movieAvailable || dual {
+                if (camera.movieAvailable || dual) && !(sideControls && (showPro || showPalette || showDial)) {
                 modePicker
                 }
                 if !sideControls { captureDock(vertical: false) }
@@ -2228,6 +2233,13 @@ struct CameraScreen: View {
                     if tutorialDone && !showTutorial && !showLibrary && !showJournalLibrary && !reviewMovie && !dual && !dualChanging { camera.start() }
                 }
             }
+    }
+}
+private struct CameraGlassGroup: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 8) { content }
+        } else { content }
     }
 }
 struct CameraButton: ViewModifier {
@@ -2528,12 +2540,14 @@ private struct FinneraProPanel: View {
 private struct FinneraFramingOverlay: View {
     let ratio: CGFloat
     let style: CameraBody
-    private var caption: String { style.rawValue + "  /  " + style.title }
+    private var panoramic: Bool { abs(ratio - 24.0 / 65) < 0.000001 }
+    private var caption: String { panoramic ? "XPan  65:24" : style.rawValue + "  /  " + NSLocalizedString(style.title, comment: "") }
     private var footer: String {
         switch style {
         case .analog: return "135  •  FILM"
-        case .digital: return "CCD  •  AUTO"
-        default: return "SOFT  •  PORTRAIT"
+        case .digital: return "CCD"
+        case .portrait: return "SOFT  •  PORTRAIT"
+        case .modern: return ""
         }
     }
     var body: some View {
@@ -2547,11 +2561,11 @@ private struct FinneraFramingOverlay: View {
                 Rectangle().strokeBorder(style.accent.opacity(0.65), lineWidth: 1)
                     .frame(width: width, height: height)
                 VStack {
-                    Text(caption).font(Font.caption.monospaced())
+                    Text(caption).font(Font.caption.monospaced()).lineLimit(1).minimumScaleFactor(0.8)
                     Spacer()
-                    Text(footer).font(Font.caption2.monospaced())
+                    if !panoramic && !footer.isEmpty { Text(footer).font(Font.caption2.monospaced()) }
                 }.padding(12).frame(width: width, height: height)
-            }.foregroundColor(style.accent)
+            }.frame(width: geo.size.width, height: geo.size.height).foregroundColor(style.accent)
         }.allowsHitTesting(false).transition(.opacity)
     }
 }
