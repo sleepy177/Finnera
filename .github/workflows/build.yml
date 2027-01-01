@@ -8,6 +8,7 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - run: python3 Tests/select_sdk.py
       - name: Detect SDK capabilities
         run: |
           xcodebuild -version
@@ -20,6 +21,11 @@ jobs:
             echo "FINNERA_FLAGS=" >> "$GITHUB_ENV"
             echo "::notice::Building standard iPhone compatibility IPA without Duo-specific SDK symbols"
           fi
+      - name: Native geometry checks and Swift parse
+        run: |
+          xcrun swiftc -parse Sources/*.swift
+          xcrun swiftc Sources/Framing.swift Tests/main.swift -o "$RUNNER_TEMP/framing"
+          "$RUNNER_TEMP/framing"
       - run: brew install xcodegen
       - name: Prepare app icon
         run: |

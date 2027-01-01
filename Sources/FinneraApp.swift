@@ -44,10 +44,13 @@ enum Look: String, CaseIterable {
         }
     }
     static let context = CIContext()
-    func render(_ data: Data, strength: Double = 1, tone: Double = 0, chroma: Double = 0) -> Data? {
-        guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return data }
+    func render(_ data: Data, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) -> Data? {
+        if ratio == nil && (strength <= 0 || (self == .natural && tone == 0 && chroma == 0)) { return data }
         guard let raw = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
-        return Self.context.jpegRepresentation(of: process(raw, strength: strength, tone: tone, chroma: chroma), colorSpace: CGColorSpaceCreateDeviceRGB())
+        let framed = ratio.map { raw.cropped(to: Framing.crop(raw.extent, ratio: $0)) } ?? raw
+        let image = process(framed, strength: strength, tone: tone, chroma: chroma)
+        return Self.context.jpegRepresentation(of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+            options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.97])
     }
     func process(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool = false) -> CIImage {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return raw }
@@ -119,7 +122,7 @@ enum Look: String, CaseIterable {
         let amount = Float(min(max(strength, 0), 1))
         let color = CIFilter.colorControls()
         color.inputImage = raw
-        let saturation: Float = self == .natural ? 1 : self == .mono ? 0 : self == .ccd ? 0.78 : self == .film ? 0.86 : 0.96
+        let saturation: Float = self == .natural ? 1 : self == .mono ? 0 : self == .ccd ? 1.08 : self == .film ? 0.86 : 0.96
         color.saturation = max(0, 1 + (saturation - 1 + Float(chroma) * 0.45) * amount)
         color.contrast = 1 + (self == .natural ? 0 : self == .ccd ? 0.18 : -0.07) * amount
         color.brightness = (self == .natural ? 0 : 0.015) * amount
@@ -171,7 +174,7 @@ enum Look: String, CaseIterable {
         if self == .film || self == .soft {
             let bloom = CIFilter.bloom()
             bloom.inputImage = result.clampedToExtent()
-            bloom.radius = 12
+            bloom.radius = Float(max(extent.width, extent.height) / 250)
             bloom.intensity = 0.22 * amount
             result = (bloom.outputImage ?? result).cropped(to: extent)
         }
@@ -181,11 +184,7 @@ enum Look: String, CaseIterable {
             vignette.intensity = 0.45 * amount
             vignette.radius = 1.2
             result = vignette.outputImage ?? result
-            if !preview, let noise = CIFilter.randomGenerator().outputImage?.cropped(to: extent) {
-                let gray = noise.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
-                let grain = gray.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(amount) * 0.09)])
-                result = grain.applyingFilter("CISoftLightBlendMode", parameters: [kCIInputBackgroundImageKey: result]).cropped(to: extent)
-            }
+            result = Emulsion.texture(result, digital: self == .ccd, amount: CGFloat(amount))
         }
         if [.cinema, .negative, .portrait, .vintage, .street].contains(self) {
             let grade = CIFilter.colorControls()
@@ -415,18 +414,19 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return bins.map { $0 / peak }
     }
     func updateLiveLook(_ look: Look, strength: Double, tone: Double, chroma: Double) {
-        filteredFrame = nil
+        if strength <= 0 || (look == .natural && tone == 0 && chroma == 0) { filteredFrame = nil }
         previewQueue.async { self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let now = CACurrentMediaTime()
-        guard now - lastPreviewTime >= 1.0 / 24, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        guard now - lastPreviewTime >= 1.0 / (hot ? 12 : 30.5), let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastPreviewTime = now
         let needsFilter = previewStrength > 0 && (previewLook != .natural || previewTone != 0 || previewChroma != 0)
         guard needsFilter || histogramEnabled else { return }
         guard previewDelivery.wait(timeout: .now()) == .success else { return }
         let raw = CIImage(cvPixelBuffer: buffer)
-        let scale = min(1, 960 / max(raw.extent.width, raw.extent.height))
+        let scale = min(1, (hot ? 640 : 1080) / max(raw.extent.width, raw.extent.height))
         let small = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let image = previewLook.process(small, strength: previewStrength, tone: previewTone, chroma: previewChroma, preview: true)
         let frame = needsFilter ? previewContext.createCGImage(image, from: image.extent) : nil
@@ -476,7 +476,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var activeDevice: AVCaptureDevice?
     private var captureAngle: CGFloat = 0
     func updateCaptureAngle(_ angle: CGFloat) { queue.async { self.captureAngle = angle } }
+    private var legacyOrientation: AVCaptureVideoOrientation = .portrait
     func updatePreviewAngle(_ angle: CGFloat) { queue.async {
+        if #unavailable(iOS 17.0) {
+            self.legacyOrientation = angle == 0 ? .landscapeRight : angle == 180 ? .landscapeLeft : angle == 270 ? .portraitUpsideDown : .portrait
+            if let c = self.videoOutput.connection(with: .video), c.isVideoOrientationSupported { c.videoOrientation = self.legacyOrientation }
+        }
         if #available(iOS 17.0, *), let c = self.videoOutput.connection(with: .video), c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
     } }
     @Published var switching = false
@@ -645,6 +650,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     }
                     self.session.addInput(input); self.input = input
                     self.session.addOutput(self.output)
+                    self.output.maxPhotoQualityPrioritization = .quality
                     self.videoOutput.alwaysDiscardsLateVideoFrames = true
                     self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                     if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput); self.videoOutput.setSampleBufferDelegate(self, queue: self.previewQueue); self.configurePreviewConnection() }
@@ -677,7 +683,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             guard self.wantsRunning, self.session.isRunning, self.output.connection(with: .video)?.isActive == true else { DispatchQueue.main.async { self.busy = false; self.message = "相机尚未准备就绪" }; return }
             self.look = look; self.strength = strength; self.tone = tone; self.chroma = chroma; self.captureRatio = ratio
             if #available(iOS 17.0, *), let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
+            if let c = self.output.connection(with: .video) {
+                if #unavailable(iOS 17.0), c.isVideoOrientationSupported { c.videoOrientation = self.legacyOrientation }
+                if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = self.input?.device.position == .front }
+            }
             let settings = AVCapturePhotoSettings()
+            settings.photoQualityPrioritization = .quality
             if useLive && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && self.audioInput == nil, let mic = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: mic) {
                 self.session.beginConfiguration(); if self.session.canAddInput(input) { self.session.addInput(input); self.audioInput = input }; self.session.commitConfiguration(); self.refreshLiveSupport()
             }
@@ -692,19 +703,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let original = photo.fileDataRepresentation()
         if liveCapture { liveStill = error == nil ? original : nil; return }
-        let data = original.flatMap { look.render($0, strength: strength, tone: tone, chroma: chroma) }.flatMap { data -> Data? in
-            guard let ratio = captureRatio else { return data }
-            guard let image = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
-            let e = image.extent
-            let target = e.width > e.height ? 1 / ratio : ratio
-            let w = min(e.width, e.height * target), h = min(e.height, e.width / target)
-            return Look.context.jpegRepresentation(of: image.cropped(to: CGRect(x: e.midX - w/2, y: e.midY - h/2, width: w, height: h)), colorSpace: CGColorSpaceCreateDeviceRGB())
-        }
+        let data = original.flatMap { look.render($0, strength: strength, tone: tone, chroma: chroma, ratio: captureRatio) }
         DispatchQueue.main.async {
             self.busy = false
-            if let data = data, error == nil {
-                self.photo = data; self.original = original; self.unsaved = true
-                do { try self.persistDraft(data, original: original) } catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)" }
+            if let result = data ?? original {
+                if data == nil || error != nil { self.message = "处理失败，已保留原片" }
+                self.photo = result; self.original = original; self.unsaved = true
+                do { try self.persistDraft(result, original: original) } catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)" }
             }
             else { self.message = error?.localizedDescription ?? "照片处理失败" }
         }
@@ -769,6 +774,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let originalProps = shotProperties
         for key in [kCGImagePropertyTIFFDictionary,kCGImagePropertyExifDictionary] {
             if let value = originalProps[key as String] { properties[key as String] = value }
+        }
+        if var exif = properties[kCGImagePropertyExifDictionary as String] as? [String:Any] {
+            exif[kCGImagePropertyExifPixelXDimension as String] = properties[kCGImagePropertyPixelWidth as String]
+            exif[kCGImagePropertyExifPixelYDimension as String] = properties[kCGImagePropertyPixelHeight as String]
+            properties[kCGImagePropertyExifDictionary as String] = exif
         }
         var tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String:Any] ?? [:]
         tiff[kCGImagePropertyTIFFModel as String] = shotModel
@@ -851,6 +861,12 @@ struct CameraPreview: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: PreviewView, context: Context) {
+        if #unavailable(iOS 17.0), let orientation = view.window?.windowScene?.interfaceOrientation,
+           let c = view.preview.connection, c.isVideoOrientationSupported {
+            let angle: CGFloat = orientation == .landscapeLeft ? 180 : orientation == .landscapeRight ? 0 : orientation == .portraitUpsideDown ? 270 : 90
+            c.videoOrientation = AVCaptureVideoOrientation(rawValue: orientation.rawValue) ?? .portrait
+            onPreviewRotation(angle)
+        }
         if #available(iOS 17.0, *), let device = device, context.coordinator.monitoredDevice !== device {
             let c = context.coordinator
             c.monitoredDevice = device
@@ -1504,21 +1520,42 @@ struct CameraScreen: View {
                  .position(x: region.midX, y: region.midY)
             }
     }
+    private var viewfinder: some View {
+        GeometryReader { proxy in
+            let size = Framing.fit(proxy.size, ratio: dual ? nil : effectiveRatio)
+            ZStack {
+                CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle)
+                    .gesture(MagnificationGesture().onChanged { value in
+                        if pinchStart == nil { pinchStart = camera.zoom }
+                        camera.setZoom((pinchStart ?? 1) * value, animated: false)
+                    }.onEnded { _ in pinchStart = nil })
+                if !dual, let frame = camera.filteredFrame {
+                    GeometryReader { geo in
+                        Image(decorative: frame, scale: 1).resizable().scaledToFill().frame(width: geo.size.width, height: geo.size.height).clipped()
+                    }.allowsHitTesting(false)
+                }
+                if grid && !dual {
+                    GeometryReader { geo in
+                        Path { p in
+                            for i in 1...2 {
+                                let x = geo.size.width * CGFloat(i) / 3
+                                let y = geo.size.height * CGFloat(i) / 3
+                                p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: geo.size.height))
+                                p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: geo.size.width, y: y))
+                            }
+                        }.stroke(.white.opacity(0.35), lineWidth: 0.5)
+                    }.allowsHitTesting(false).transition(.opacity)
+                }
+            }.frame(width: size.width, height: size.height).clipped()
+                .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
+        }.ignoresSafeArea()
+    }
     private var cameraLayers: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle).ignoresSafeArea()
-                .gesture(MagnificationGesture().onChanged { value in
-                    if pinchStart == nil { pinchStart = camera.zoom }
-                    camera.setZoom((pinchStart ?? 1) * value, animated: false)
-                }.onEnded { _ in pinchStart = nil })
-            if !dual, !videoMode, (look != .natural || tone != 0 || chroma != 0), strength > 0, let frame = camera.filteredFrame {
-                GeometryReader { geo in
-                    Image(decorative: frame, scale: 1).resizable().scaledToFill().frame(width: geo.size.width, height: geo.size.height).clipped()
-                }.ignoresSafeArea().allowsHitTesting(false)
-            }
+            viewfinder
             if dual { DualPreview(bridge: dualCapture, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
-            if let framingRatio = effectiveRatio, !dual { FinneraFramingOverlay(ratio: framingRatio, style: bodyStyle) }
+            if let framingRatio = effectiveRatio, !dual { FinneraFramingOverlay(ratio: framingRatio, style: bodyStyle).ignoresSafeArea() }
             if let start = recordingStarted, camera.recording || dualCapture.recording { FinneraRecordingBadge(start: start) }
             if countdown > 0 { Text("\(countdown)").font(.system(size: 84, weight: .semibold, design: .rounded)).foregroundColor(.white).shadow(radius: 8).allowsHitTesting(false) }
             if showLevel && level.available && !dual {
@@ -1526,18 +1563,6 @@ struct CameraScreen: View {
                     Capsule().fill(.white.opacity(0.6)).frame(width: 92, height: 2)
                     Capsule().fill(abs(level.angle) < 1.5 ? Color.green : Color.white).frame(width: 58, height: 3).rotationEffect(.degrees(level.angle))
                 }.allowsHitTesting(false).accessibilityLabel("水平仪")
-            }
-            if grid {
-                GeometryReader { geo in
-                    Path { p in
-                        for i in 1...2 {
-                            let x = geo.size.width * CGFloat(i) / 3
-                            let y = geo.size.height * CGFloat(i) / 3
-                            p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: geo.size.height))
-                            p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: geo.size.width, y: y))
-                        }
-                    }.stroke(.white.opacity(0.35), lineWidth: 0.5)
-                }.allowsHitTesting(false).transition(.opacity)
             }
             controlOverlay
         }
@@ -1888,9 +1913,8 @@ private struct FinneraFramingOverlay: View {
     }
     var body: some View {
         GeometryReader { geo in
-            let aspect: CGFloat = geo.size.width > geo.size.height ? 1 / ratio : ratio
-            let width: CGFloat = max(1, min(geo.size.width, geo.size.height * aspect))
-            let height: CGFloat = width / aspect
+            let size = Framing.fit(geo.size, ratio: ratio)
+            let width = size.width, height = size.height
             ZStack {
                 Rectangle().fill(Color.black.opacity(0.72))
                     .overlay(Rectangle().frame(width: width, height: height).blendMode(.destinationOut))
