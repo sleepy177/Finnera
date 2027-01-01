@@ -485,6 +485,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard pendingMovie == nil else { message = "请先保存上一段录像"; return }
         do { try FileManager.default.createDirectory(at: Self.movieDraftURL.deletingLastPathComponent(), withIntermediateDirectories: true); try FileManager.default.moveItem(at: url, to: Self.movieDraftURL); pendingMovie = Self.movieDraftURL; message = "双摄录像完成" } catch { pendingMovie = url; message = error.localizedDescription }
     }
+    func discardMovie() {
+        guard !busy, !recording, let url = pendingMovie else { return }
+        do {
+            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+            pendingMovie = nil
+            message = ""
+        } catch { message = error.localizedDescription }
+    }
     func saveMovie() {
         guard let url = pendingMovie, !busy, !recording else { return }
         busy = true
@@ -887,12 +895,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     func stop(completion: (() -> Void)? = nil) { cancelDevelopment(); ready = false; queue.async { self.wantsRunning = false; self.stopStream(); if self.movieOutput.isRecording { self.movieOutput.stopRecording() }; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
-    func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) {
+    private var remaining = 0
+    func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?, series: Int = 0) {
         guard ready, !busy, !switching, !recording else { return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
+        remaining = series
         cancelDevelopment()
         shotDate = Date(); shotLocation = captureLocation.current
         busy = true; message = ""
+        if series > 0 { message = "连拍 · \(4-series)/3" }
         let mode = stack
         guard mode == .single || (!manualExposure && !liveEnabled && !flash && canBracket) else {
             busy = false; message = "多帧模式需要自动曝光，请关闭闪光灯和实况"; return
@@ -915,7 +926,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let settings: AVCapturePhotoSettings
             if mode == .single {
                 settings = AVCapturePhotoSettings()
-                settings.photoQualityPrioritization = .quality
+                settings.photoQualityPrioritization = series > 0 ? .balanced : .quality
             } else {
                 guard let device = self.input?.device, self.output.maxBracketedCapturePhotoCount >= 3,
                       let stack = mode.settings(device: device) else {
@@ -968,17 +979,22 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let master = base
             let data = snapshot.render(master ?? original)
             DispatchQueue.main.async {
-                defer { self.busy = false }
+                self.busy = false
                 self.message = mode != .single && master == nil ? "无法可靠合成，已保留单帧" : ""
                 if data == nil { self.message = "处理失败，已保留原片" }
                 self.recipe = snapshot
                 self.fused = master
                 self.photo = data ?? original
-                self.showDevelopment(data ?? original, ratio: snapshot.ratio)
+                if self.remaining <= 1 { self.showDevelopment(data ?? original, ratio: snapshot.ratio) }
                 self.original = original
                 self.unsaved = true
                 do { try self.persistDraft(data ?? original, original: original) }
-                catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)" }
+                catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)"; self.remaining = 0; return }
+                if self.remaining > 0 && data != nil && error == nil {
+                    let count = self.remaining
+                    self.remaining = 0
+                    self.save(continueSeries: count - 1)
+                }
             }
         }
     }
@@ -1100,7 +1116,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         CGImageDestinationAddImageFromSource(dest,source,0,properties as CFDictionary)
         return CGImageDestinationFinalize(dest) ? buffer as Data : data
     }
-    func save() {
+    func save(continueSeries: Int = 0) {
         guard let data = photo, unsaved, !busy else { return }
         let paired = pairedDraft ? Self.liveURL : nil
         let date = shotDate, location = shotLocation
@@ -1119,7 +1135,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 DispatchQueue.main.async {
                     self.busy = false
                     self.message = success ? "已保存到相册" : (error?.localizedDescription ?? "保存失败")
-                    if success { self.unsaved = false; self.pairedDraft = false; do { try self.removeDraft(); if let paired = paired { try FileManager.default.removeItem(at: paired) } } catch { self.message = "照片已保存，但草稿清理失败" }; if Feedback.enabled { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
+                    if success { self.unsaved = false; self.pairedDraft = false; do { try self.removeDraft(); if let paired = paired { try FileManager.default.removeItem(at: paired) } } catch { self.message = "照片已保存，但草稿清理失败" }; if Feedback.enabled && continueSeries == 0 { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
+                    if success && continueSeries > 0 && self.ready && !self.switching {
+                        let recipe = self.recipe
+                        self.capture(recipe.look, strength: recipe.strength, tone: recipe.tone, chroma: recipe.chroma, ratio: recipe.ratio, series: continueSeries)
+                    }
                 }
             }
         }
@@ -1554,6 +1574,8 @@ struct CameraScreen: View {
     @State private var showJournal = false
     @State private var showJournalLibrary = false
     @State private var showLibrary = false
+    @State private var reviewMovie = false
+    @State private var burst = false
     @Namespace private var origin
     @AppStorage("finnera.location.enabled") private var locationEnabled = false
     @State private var showPhotoInfo = false
@@ -1626,7 +1648,7 @@ struct CameraScreen: View {
             if !dual && !dualChanging && scenePhase == .active { takePhoto() }
         }
     }
-    private func takePhoto() { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: effectiveRatio) }
+    private func takePhoto() { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: effectiveRatio, series: burst && !camera.liveEnabled && camera.stack == .single ? 3 : 0) }
     @State private var confirmDiscard = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1669,7 +1691,7 @@ struct CameraScreen: View {
     private func captureDock(vertical: Bool) -> some View {
         AnyCameraStack(vertical: vertical) {
             if let image = camera.thumbnail {
-                        Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { if !camera.recording && !dualCapture.recording { showPhoto = true } }.accessibilityLabel("查看照片")
+                        Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { if !camera.recording && !dualCapture.recording && !camera.busy { showPhoto = true } }.accessibilityLabel("查看照片")
                             .modifier(PhotoOrigin(space: origin))
                     } else {
                         Button { showLibrary = true } label: { Image(systemName: "photo.on.rectangle").frame(width: 44, height: 44) }
@@ -1881,6 +1903,9 @@ struct CameraScreen: View {
                     Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(look.rawValue).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dualChanging || (!dual && !camera.dataVideo) || camera.liveEnabled)
                     Menu {
                         if !videoMode && !dual {
+                            if !camera.liveEnabled && camera.stack == .single {
+                                Toggle("三张连拍并存入相册", isOn: $burst)
+                            }
                             if camera.canBracket && !camera.liveEnabled {
                                 Picker("多帧拍摄", selection: $camera.stack) {
                                     ForEach(CaptureStack.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
@@ -1921,9 +1946,9 @@ struct CameraScreen: View {
                         Toggle("触觉反馈", isOn: $haptics)
                     Toggle("风格快门音效", isOn: $shutterEffects)
                     } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
-                    if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
+                    if camera.pendingMovie != nil { Button { reviewMovie = true } label: { Label("查看录像", systemImage: "play.rectangle") }.modifier(CameraButton()).disabled(camera.busy) }
                     if camera.liveAvailable && !dual && !videoMode {
-                        Button { camera.liveEnabled.toggle(); if camera.liveEnabled { camera.stack = .single; showPalette = false; look = .natural; tone = 0; chroma = 0; selectedRatio = nil } } label: { Image(systemName: camera.liveEnabled ? "livephoto" : "livephoto.slash").foregroundColor(camera.liveEnabled ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("实况照片").disabled(camera.busy || camera.switching)
+                        Button { camera.liveEnabled.toggle(); if camera.liveEnabled { burst = false; camera.stack = .single; showPalette = false; look = .natural; tone = 0; chroma = 0; selectedRatio = nil } } label: { Image(systemName: camera.liveEnabled ? "livephoto" : "livephoto.slash").foregroundColor(camera.liveEnabled ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("实况照片").disabled(camera.busy || camera.switching)
                     }
                     if camera.recording && camera.dataVideo {
                         Button { camera.pauseMovie() } label: { Image(systemName: camera.paused ? "play.fill" : "pause.fill") }
@@ -1971,6 +1996,9 @@ struct CameraScreen: View {
                 ZStack {
             VStack {
                 topControls
+                if burst && camera.stack == .single && !camera.liveEnabled && !videoMode && !dual {
+                    Button("连拍 ×3 · 自动保存") { burst = false }.modifier(CameraButton()).disabled(camera.busy)
+                }
                 if camera.stack != .single && !videoMode && !dual {
                     Button(camera.stack.rawValue + " ×3  ·  关闭") { camera.stack = .single }.modifier(CameraButton()).disabled(camera.busy)
                 }
@@ -2069,6 +2097,9 @@ struct CameraScreen: View {
     private var presentedCamera: some View {
         cameraLayers
             .sheet(isPresented: $showJournalLibrary) { JournalLibrary() }
+            .sheet(isPresented: $reviewMovie) {
+                if let url = camera.pendingMovie { MovieDraftView(camera: camera, url: url) }
+            }
             .sheet(isPresented: $showLibrary) { MediaLibrary() }
             .sheet(isPresented: $showPhoto) { photoSheet.modifier(PhotoDestination(space: origin)) }
             .sheet(isPresented: $showBodies) { bodyPicker }
@@ -2106,7 +2137,7 @@ struct CameraScreen: View {
     private var colorMonitoredCamera: some View {
         monitoredCamera
             .onChange(of: camera.stack) { mode in
-                if mode != .single { camera.flash = false; camera.manualExposure = false; camera.applyExposure() }
+                if mode != .single { burst = false; camera.flash = false; camera.manualExposure = false; camera.applyExposure() }
             }
             .onChange(of: camera.monitoring) { _ in refreshLiveLook() }
             .onChange(of: camera.portrait) { _ in refreshLiveLook() }

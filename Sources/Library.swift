@@ -274,3 +274,32 @@ struct PhotoDestination: ViewModifier {
         else { content }
     }
 }
+
+struct MovieDraftView: View {
+    @ObservedObject var camera: Camera
+    let url: URL
+    @State private var player: AVPlayer?
+    @State private var confirm = false
+    @State private var sharing = false
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack {
+            HStack {
+                Button("关闭") { dismiss() }
+                Spacer()
+                Button("分享") { player?.pause(); sharing = true }
+                Button("存入相册") { player?.pause(); camera.saveMovie() }.disabled(camera.busy)
+            }
+            if let player { VideoPlayer(player: player) }
+            if !camera.message.isEmpty { Text(camera.message).font(.caption) }
+            Button("放弃录像草稿", role: .destructive) { confirm = true }.disabled(camera.busy)
+        }.padding()
+        .onAppear { player = AVPlayer(url: url) }
+        .onDisappear { player?.pause() }
+        .onChange(of: camera.pendingMovie) { if $0 == nil { dismiss() } }
+        .sheet(isPresented: $sharing) { ShareSheet(items: [url]) }
+        .confirmationDialog("永久删除这段未保存的录像？", isPresented: $confirm, titleVisibility: .visible) {
+            Button("删除草稿", role: .destructive) { player?.pause(); camera.discardMovie() }
+        }
+    }
+}
