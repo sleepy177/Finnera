@@ -652,6 +652,7 @@ struct FreeJournalBoard: View {
     @State private var inkColor = Color.primary
     @State private var inkWidth: CGFloat = 4
     @State private var erasing = false
+    @State private var penKind = 0
     @Environment(\.scenePhase) private var scenePhase
     private var scale: CGFloat { min(8, max(0.1, zoom * zoomDelta)) }
     private var folder: URL { JournalCaptureArchive.folder.deletingLastPathComponent().appendingPathComponent("FreeJournalBoards", isDirectory: true) }
@@ -681,7 +682,7 @@ struct FreeJournalBoard: View {
                 }
                 FreeJournalInk(canvas: inkCanvas, data: $inkData, active: drawingMode,
                                offset: CGSize(width: geo.size.width / 2 + pan.width + panDelta.width, height: geo.size.height / 2 + pan.height + panDelta.height),
-                               scale: scale, color: UIColor(inkColor), width: inkWidth, erasing: erasing)
+                               scale: scale, color: UIColor(inkColor), width: inkWidth, erasing: erasing, penKind: penKind)
                     .allowsHitTesting(drawingMode)
                 VStack {
                     HStack {
@@ -707,14 +708,20 @@ struct FreeJournalBoard: View {
                         }.modifier(PaletteSurface())
                     }
                     HStack {
-                        Button { if let previous = undo.popLast() { redo.append(items); items = previous; selected = nil } } label: { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty)
-                        Button { if let next = redo.popLast() { undo.append(items); items = next; selected = nil } } label: { Image(systemName: "arrow.uturn.forward") }.disabled(redo.isEmpty)
+                        Button { if drawingMode { inkCanvas.undoManager?.undo() } else if let previous = undo.popLast() { redo.append(items); items = previous; selected = nil } } label: { Image(systemName: "arrow.uturn.backward") }.disabled(!drawingMode && undo.isEmpty)
+                        Button { if drawingMode { inkCanvas.undoManager?.redo() } else if let next = redo.popLast() { undo.append(items); items = next; selected = nil } } label: { Image(systemName: "arrow.uturn.forward") }.disabled(!drawingMode && redo.isEmpty)
                         Spacer()
                         Menu { Button("App 内照片") { appPicker = true }; Button("系统相册") { systemPicker = true } } label: { Image(systemName: "photo.on.rectangle") }
                         Button { draftText = ""; textEditor = true } label: { Image(systemName: "textformat") }
                         Button { drawingMode.toggle(); selected = nil } label: { Image(systemName: drawingMode ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle") }
                         if drawingMode {
                             ColorPicker("笔色", selection: $inkColor).labelsHidden()
+                            Menu {
+                                Button("钢笔") { penKind = 0; erasing = false }
+                                Button("铅笔") { penKind = 1; erasing = false }
+                                Button("荧光笔") { penKind = 2; erasing = false }
+                                ForEach([2, 4, 8, 12, 20], id: \.self) { value in Button("笔宽 \(value)") { inkWidth = CGFloat(value) } }
+                            } label: { Image(systemName: "slider.horizontal.3") }
                             Button { erasing.toggle() } label: { Image(systemName: erasing ? "eraser.fill" : "eraser") }
                         }
                         Spacer()
@@ -750,6 +757,8 @@ struct FreeJournalBoard: View {
         }
         .onChange(of: items) { _ in save() }
         .onChange(of: inkData) { _ in save() }
+        .onChange(of: zoom) { _ in save() }
+        .onChange(of: pan) { _ in save() }
         .onChange(of: scenePhase) { if $0 != .active { save() } }
     }
     private func object(_ item: FreeJournalItem) -> some View {
@@ -805,11 +814,13 @@ struct FreeJournalBoard: View {
         } catch { status = "恢复失败：" + error.localizedDescription; history = false }
     }
     private func save() {
-        guard dragStart == nil, !items.isEmpty || !inkData.isEmpty else { return }
+        guard dragStart == nil else { return }
+        let destination = folder.appendingPathComponent(boardID.uuidString).appendingPathExtension("json")
+        guard !items.isEmpty || !inkData.isEmpty || FileManager.default.fileExists(atPath: destination.path) else { return }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let record = FreeJournalRecord(items: items, ink: inkData, pan: pan, zoom: zoom)
-            try JSONEncoder().encode(record).write(to: folder.appendingPathComponent(boardID.uuidString).appendingPathExtension("json"), options: .atomic)
+            try JSONEncoder().encode(record).write(to: destination, options: .atomic)
         } catch { status = error.localizedDescription }
     }
 }
@@ -828,6 +839,7 @@ private struct FreeJournalInk: UIViewRepresentable {
     let color: UIColor
     let width: CGFloat
     let erasing: Bool
+    let penKind: Int
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> PKCanvasView {
         canvas.backgroundColor = .clear
@@ -840,7 +852,8 @@ private struct FreeJournalInk: UIViewRepresentable {
     func updateUIView(_ view: PKCanvasView, context: Context) {
         let c = context.coordinator
         c.parent = self
-        view.tool = erasing ? PKEraserTool(.vector) : PKInkingTool(.pen, color: color, width: width * scale)
+        let kind: PKInkingTool.InkType = [.pen, .pencil, .marker][min(2, max(0, penKind))]
+        if erasing { view.tool = PKEraserTool(.vector) } else { view.tool = PKInkingTool(kind, color: color, width: max(1, width * scale)) }
         if c.offset != offset || c.scale != scale || c.world != data {
             c.offset = offset; c.scale = scale; c.world = data
             let world = (try? PKDrawing(data: data)) ?? PKDrawing()
