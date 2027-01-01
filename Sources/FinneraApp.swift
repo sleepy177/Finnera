@@ -126,6 +126,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var activeDevice: AVCaptureDevice?
     private var captureAngle: CGFloat = 0
     func updateCaptureAngle(_ angle: CGFloat) { queue.async { self.captureAngle = angle } }
+    func updatePreviewAngle(_ angle: CGFloat) { queue.async {
+        if #available(iOS 17.0, *), let c = self.videoOutput.connection(with: .video), c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
+    } }
     @Published var switching = false
     @Published var original: Data?
     @Published var flash = false
@@ -350,6 +353,7 @@ struct CameraPreview: UIViewRepresentable {
     let onFocus: (CGPoint) -> Void
     let device: AVCaptureDevice?
     let onRotation: (CGFloat) -> Void
+    let onPreviewRotation: (CGFloat) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(onFocus) }
     final class Coordinator: NSObject {
         var action: (CGPoint) -> Void
@@ -393,6 +397,7 @@ struct CameraPreview: UIViewRepresentable {
                     DispatchQueue.main.async {
                         let angle = coordinator.videoRotationAngleForHorizonLevelPreview
                         if let connection = view?.preview.connection, connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+                        onPreviewRotation(angle)
                     }
                 },
                 rotation.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.initial, .new]) { coordinator, _ in
@@ -573,7 +578,7 @@ struct CameraScreen: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle).ignoresSafeArea()
+            CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle).ignoresSafeArea()
                 .gesture(MagnificationGesture().onChanged { value in
                     if pinchStart == nil { pinchStart = camera.zoom }
                     camera.setZoom((pinchStart ?? 1) * value, animated: false)
@@ -586,13 +591,14 @@ struct CameraScreen: View {
             if dual { DualPreview(onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
             if bodyStyle != .modern && !dual {
                 GeometryReader { geo in
-                    let width = max(1, min(geo.size.width - 32, (geo.size.height * 0.56) * bodyStyle.ratio))
-                    let height = width / bodyStyle.ratio
+                    let ratio = geo.size.width > geo.size.height ? 1 / bodyStyle.ratio : bodyStyle.ratio
+                    let width = max(1, min(geo.size.width, geo.size.height * ratio))
+                    let height = width / ratio
                     ZStack {
                         Rectangle().fill(.black.opacity(0.72)).overlay(
-                            RoundedRectangle(cornerRadius: 20).frame(width: width, height: height).blendMode(.destinationOut)
+                            Rectangle().frame(width: width, height: height).blendMode(.destinationOut)
                         ).compositingGroup()
-                        RoundedRectangle(cornerRadius: 20).strokeBorder(bodyStyle.accent.opacity(0.65), lineWidth: 1).frame(width: width, height: height)
+                        Rectangle().strokeBorder(bodyStyle.accent.opacity(0.65), lineWidth: 1).frame(width: width, height: height)
                         VStack {
                             Text(bodyStyle.rawValue + "  /  " + bodyStyle.title).font(.caption.monospaced())
                             Spacer()
