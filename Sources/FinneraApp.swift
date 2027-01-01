@@ -1313,15 +1313,15 @@ struct CameraPreview: UIViewRepresentable {
 }
 
 enum CameraBody: String, CaseIterable {
-    case modern = "F1", digital = "C200", analog = "F35", portrait = "P85"
+    case modern = "F1", digital = "C200", midnight = "C300", analog = "F35", portrait = "P85"
     var title: String {
-        switch self { case .modern: return "原生"; case .digital: return "千禧 CCD"; case .analog: return "35mm 胶片"; case .portrait: return "柔光人像" }
+        switch self { case .modern: return "原生"; case .digital: return "银白 CCD"; case .midnight: return "深蓝 CCD"; case .analog: return "35mm 胶片"; case .portrait: return "柔光人像" }
     }
     var look: Look {
-        switch self { case .modern: return .natural; case .digital: return .ccd; case .analog: return .film; case .portrait: return .portrait }
+        switch self { case .modern: return .natural; case .digital: return .ccd; case .midnight: return .warm; case .analog: return .film; case .portrait: return .portrait }
     }
     var accent: Color {
-        switch self { case .modern: return .white; case .digital: return .cyan; case .analog: return .orange; case .portrait: return .pink }
+        switch self { case .modern: return .white; case .digital: return .white; case .midnight: return .blue; case .analog: return .orange; case .portrait: return .pink }
     }
     var ratio: CGFloat { self == .analog ? 2.0 / 3.0 : 3.0 / 4.0 }
 }
@@ -1960,6 +1960,11 @@ struct CameraScreen: View {
                 
         }.padding(.horizontal, vertical ? 0 : 18).padding(.vertical, vertical ? 12 : 4)
             .foregroundColor(.white).tint(.white)
+            .background {
+                if bodyStyle != .modern {
+                    RoundedRectangle(cornerRadius: 24).fill(LinearGradient(colors: bodyStyle == .digital ? [Color(white: 0.75), Color(white: 0.32)] : bodyStyle == .midnight ? [Color(red: 0.12, green: 0.20, blue: 0.33), .black] : [Color(white: 0.24), .black], startPoint: .topLeading, endPoint: .bottomTrailing))
+                }
+            }
     }
     private var bodyPicker: some View {
             ScrollView {
@@ -2872,7 +2877,7 @@ private struct FinneraFramingOverlay: View {
     private var footer: String {
         switch style {
         case .analog: return "135  •  FILM"
-        case .digital: return "CCD"
+        case .digital, .midnight: return "CCD"
         case .portrait: return "SOFT  •  PORTRAIT"
         case .modern: return ""
         }
