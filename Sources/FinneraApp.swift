@@ -742,8 +742,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 defer { d.unlockForConfiguration() }
                 if d.isRampingVideoZoom { d.cancelVideoZoomRamp() }
                 let factor = LensZoom.factor(target, scale: self.zoomScale, minimum: d.minAvailableVideoZoomFactor, maximum: d.maxAvailableVideoZoomFactor)
-                if animated { d.ramp(toVideoZoomFactor: factor, withRate: 6) }
-                else { d.videoZoomFactor = factor }
+                if animated {
+                    let distance = abs(log(max(0.01, factor) / max(0.01, d.videoZoomFactor)))
+                    let rate = Float(min(8, max(1.5, distance * 5)))
+                    d.ramp(toVideoZoomFactor: factor, withRate: rate)
+                } else {
+                    d.videoZoomFactor = factor
+                }
                 if !animated {
                     let actual = d.videoZoomFactor / self.zoomScale
                     DispatchQueue.main.async { self.zoom = actual }
