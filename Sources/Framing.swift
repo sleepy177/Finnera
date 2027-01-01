@@ -50,3 +50,13 @@ enum LensZoom {
         return stops.filter { $0 > 0 }.min { abs(log(value / $0)) < abs(log(value / $1)) }
     }
 }
+
+/// Choose once when the pinch begins, even if the fingers cross a border.
+enum DualPinchTarget {
+    case rearLens, frontLens, insetSize
+
+    static func select(split: Bool, swapped: Bool, onSecondary: Bool) -> Self {
+        if onSecondary && !split { return .insetSize }
+        return swapped != onSecondary ? .frontLens : .rearLens
+    }
+}

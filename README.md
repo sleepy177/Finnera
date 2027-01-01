@@ -9,6 +9,12 @@ Native iPhone camera for iOS 15 and later. The Device IPA workflow generates the
 - Tap to meter, hold for single-shot AF/AE, drag vertically to adjust EV, swipe horizontally to change modes and pinch to zoom. Pro controls include preview-only peaking and clipping, Vision-based face smoothing and software background blur.
 - The editor works from the original or the fused master. Re-editable settings persist with the pending draft. Saving to Photos clears that draft. Journal entries are separate local files. Search the text including #tags. Close the editor to save, or use Save Draft. Cloud sync is unavailable in this unsigned configuration.
 
+## Camera controls to check on an iPhone
+
+- Tap each lens stop, long-press for the dial, then pinch on the central image. Only touches inside the free viewfinder should meter. Repeat with XPan, the pro panel and both landscape orientations. Verify the camera selector, flash, Live Photo, dual and settings controls fit across the top at 320 pt. Pro and styles flank the shooting modes.
+- Open dual capture. The shutter should unlock only after frames from both cameras arrive. Pinch the main picture for lens zoom. Drag or pinch the inset to reposition or resize it. Double-tap the inset to exchange cameras. Switch to split and pinch each side independently. Check zoom and alignment in saved photos and movies with and without a style.
+- Visit Photos or the journal for longer than five seconds, then dismiss. Ensure the dual layout returns and both feeds resume. Repeat the switch between single and dual, including with a warm device. Note any displayed failure reason and device model. Verify that a hardware budget failure or an interrupted feed returns to single capture.
+
 ## Verification and next entry points
 
 Run Device IPA on main. Read the detected SDK and test results before interpreting the build. The macOS host checks exercise framing and synthetic Core Image frames written to an H.264 movie with a pause. Tests/check_ipa.py checks the archive, executable, icon, device family, permission strings, translations and sound resources. No simulator is involved.

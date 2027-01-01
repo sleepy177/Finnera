@@ -80,3 +80,13 @@ assert(LensZoom.factor(0.5, scale: 1, minimum: 1, maximum: 3) == 1)
 assert(LensZoom.factor(8, scale: 2, minimum: 1, maximum: 9) == 9)
 assert(LensZoom.nearest(2.3, stops: zoomStops) == 2)
 print("Wide-relative zoom checks passed")
+
+for swapped in [false, true] {
+    for split in [false, true] {
+        let main = DualPinchTarget.select(split: split, swapped: swapped, onSecondary: false)
+        let other = DualPinchTarget.select(split: split, swapped: swapped, onSecondary: true)
+        assert(main == (swapped ? .frontLens : .rearLens))
+        assert(other == (split ? (swapped ? .rearLens : .frontLens) : .insetSize))
+    }
+}
+print("Dual pinch routing checks passed")

@@ -121,9 +121,18 @@ struct DualInput: UIViewRepresentable {
             guard let target = bridge?.view, window != nil, target.window === window else { return }
             target.setInteractionArea(convert(bounds, to: target))
         }
+        private var pinchTarget: DualPinchTarget?
         override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-            guard bounds.contains(point), let target = bridge?.view else { return false }
-            return target.containsInset(convert(point, to: target))
+            bounds.contains(point) && bridge?.ready == true
+        }
+        override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+            guard let target = bridge?.view else { return false }
+            let location = gesture.location(in: target)
+            if gesture is UIPanGestureRecognizer {
+                return target.pinchTarget(at: location) == .insetSize
+            }
+            if gesture is UITapGestureRecognizer { return target.containsInset(location) }
+            return true
         }
         @objc private func moveInset(_ gesture: UIPanGestureRecognizer) {
             guard gesture.state == .changed else { return }
@@ -131,8 +140,13 @@ struct DualInput: UIViewRepresentable {
             gesture.setTranslation(.zero, in: self)
         }
         @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
-            guard gesture.state == .changed else { return }
-            bridge?.view?.resizeInset(gesture.scale)
+            guard let view = bridge?.view else { return }
+            if gesture.state == .began {
+                pinchTarget = view.pinchTarget(at: gesture.location(in: view))
+            }
+            guard gesture.state == .changed || gesture.state == .began, let pinchTarget else { return }
+            if pinchTarget == .insetSize { view.resizeInset(gesture.scale) }
+            else { view.zoomLens(pinchTarget, by: gesture.scale) }
             gesture.scale = 1
         }
         @objc private func exchange() { bridge?.view?.swapCameras() }
