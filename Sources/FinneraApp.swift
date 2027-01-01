@@ -52,10 +52,11 @@ enum Look: String, CaseIterable, Codable {
         let graded = fullLook(raw, strength: 1, tone: t, chroma: c, preview: preview)
         let target = IndependentColorResponse.apply(graded, look: self)
         guard a < 1 else { return target }
-        let mask = CIImage(color: CIColor(red: CGFloat(a), green: CGFloat(a), blue: CGFloat(a), alpha: 1)).cropped(to: raw.extent)
-        return target.applyingFilter("CIBlendWithMask", parameters: [
-            kCIInputBackgroundImageKey: raw, kCIInputMaskImageKey: mask
-        ]).cropped(to: raw.extent)
+        let blend = CIFilter.dissolveTransition()
+        blend.inputImage = raw
+        blend.targetImage = target
+        blend.time = Float(a)
+        return (blend.outputImage ?? raw).cropped(to: raw.extent)
     }
     private static func adjustPalette(_ image: CIImage, tone: Double, chroma: Double) -> CIImage {
         guard tone != 0 || chroma != 0 else { return image }
