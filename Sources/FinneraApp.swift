@@ -1603,7 +1603,7 @@ struct CameraScreen: View {
                 }.padding(16).frame(maxWidth: 560)
             }.modifier(SoftCameraEdges())
         }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true; if scenePhase == .active && !dual { camera.start() } }) {
-            FinneraTutorial(page:$tutorialPage, camera:camera) { tutorialDone = true; showTutorial = false }
+            FinneraTutorial(page:$tutorialPage, camera:camera, selectedLook:look, selectedStrength:strength, selectedTone:tone, selectedChroma:chroma) { tutorialDone = true; showTutorial = false }
         }.onChange(of: showHistogram) { camera.setHistogramEnabled($0) }.onChange(of: showLevel) { enabled in if enabled && scenePhase == .active { level.start() } else { level.stop() } }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: dualCapture.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if showLevel { level.start() }; if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { level.stop(); cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
             if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
             else if phase == .active { if showLevel { level.start() }; if tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() } }
@@ -1909,11 +1909,21 @@ private struct FinneraTutorial: View {
     @Binding var page: Int
     @ObservedObject var camera: Camera
     @State private var practiceCamera = false
+    @State private var originalZoom: CGFloat = 1
+    @State private var originalBias: Float = 0
+    @State private var originalLook: Look = .natural
+    @State private var sampleFrame: UIImage?
+    @State private var practiceDual = false
+    @StateObject private var practiceBridge = DualCaptureBridge()
     @State private var practiceCanvas = PKCanvasView()
     @State private var insetOffset = CGSize.zero
     @State private var insetScale: CGFloat = 1
     @State private var insetBase: CGFloat = 1
     let finish: () -> Void
+    let selectedLook: Look
+    let selectedStrength: Double
+    let selectedTone: Double
+    let selectedChroma: Double
     @State private var sampleLook = 0
     @State private var sampleZoom = 1.0
     @State private var sampleNote = ""
@@ -1925,7 +1935,7 @@ private struct FinneraTutorial: View {
     private let details = ["在设备上完成拍摄与创作。","切换照片与录像，点击取景对焦，捏合或选择焦段。","点击摄影风格展开分类，长按收藏；精细调色可调整强度、影调和色彩。","在专业面板调节设备支持的 ISO、快门、曝光、对焦与白平衡。","支持的设备可开启双摄，拖动、捏合小窗，双击交换主副画面。","支持的拍摄配置可开启实况照片；开启后部分风格和画幅不可用。","拍摄后打开照片预览，进入影像手账，添加手写、文字、装饰与拼贴，再独立保存。","点击照片信息按钮查看机型、摄影参数和位置。定位默认关闭，可在设置中授权。"]
     var body: some View {
         VStack(spacing:16) {
-            HStack { Text("\(page+1) / \(titles.count)").font(.caption.monospacedDigit()).foregroundColor(.secondary); Spacer(); Button("跳过",action:finish).modifier(CameraButton()) }
+            HStack { Text("\(page+1) / \(titles.count)").font(.caption.monospacedDigit()).foregroundColor(.secondary); Spacer(); Button("跳过") { endPractice(); finish() }.modifier(CameraButton()) }
             ProgressView(value:Double(page+1),total:Double(titles.count))
             TabView(selection:$page) {
                 ForEach(titles.indices,id:\.self) { index in
@@ -1943,11 +1953,36 @@ private struct FinneraTutorial: View {
                 if page > 0 { Button("上一步") { withAnimation { page -= 1 } }.modifier(CameraButton()) }
                 Spacer()
                 Button(page == titles.count-1 ? "开始拍摄" : "下一步") {
-                    if page == titles.count-1 { finish() } else { withAnimation { page += 1 } }
+                    if page == titles.count-1 { endPractice(); finish() } else { withAnimation { page += 1 } }
                 }.modifier(CameraButton())
             }
         }.padding(24).preferredColorScheme(.dark)
-        .onChange(of:page) { value in if value != 1 && practiceCamera { camera.stop(); practiceCamera = false } }
+        .onChange(of:page) { value in
+            UISelectionFeedbackGenerator().selectionChanged()
+            endPractice()
+        }
+        .onChange(of:sampleZoom) { value in if practiceCamera && page == 1 { camera.setZoom(CGFloat(value),animated:false) } }
+        .onChange(of:sampleExposure) { value in if practiceCamera && page == 3 { camera.applyBias(Float(value)) } }
+        .onChange(of:sampleLook) { value in if practiceCamera && page == 2 { camera.updateLiveLook([.natural,.film,.ccd,.portrait][value],strength:1,tone:0,chroma:0); UISelectionFeedbackGenerator().selectionChanged() } }
+    }
+    private func beginPractice() {
+        originalZoom = camera.zoom; originalBias = camera.exposureBias
+        sampleZoom = Double(camera.zoom); sampleExposure = Double(camera.exposureBias)
+        practiceCamera = true; camera.start()
+        if page == 2 { camera.updateLiveLook([.natural,.film,.ccd,.portrait][sampleLook],strength:1,tone:0,chroma:0) }
+    }
+    private func endPractice() {
+        if practiceCamera {
+            camera.setZoom(originalZoom,animated:false); camera.applyBias(originalBias)
+            camera.updateLiveLook(selectedLook,strength:selectedStrength,tone:selectedTone,chroma:selectedChroma)
+            camera.stop(); practiceCamera = false
+        }
+        practiceDual = false
+    }
+    private var practicePreview: some View {
+        CameraPreview(session:camera.session,onFocus:{ camera.focusAt($0) },device:camera.activeDevice,onRotation:{ camera.updateCaptureAngle($0) },onPreviewRotation:{ camera.updatePreviewAngle($0) })
+            .overlay { if page == 2 && sampleLook != 0, let frame = camera.filteredFrame { Image(decorative:frame,scale:1).resizable().scaledToFill().allowsHitTesting(false) } }
+            .frame(height:180).clipped().clipShape(RoundedRectangle(cornerRadius:18))
     }
     @ViewBuilder private func demo(_ index:Int) -> some View {
         switch index {
@@ -1957,16 +1992,16 @@ private struct FinneraTutorial: View {
                     CameraPreview(session:camera.session,onFocus:{ camera.focusAt($0) },device:camera.activeDevice,onRotation:{ camera.updateCaptureAngle($0) },onPreviewRotation:{ camera.updatePreviewAngle($0) })
                         .frame(height:180).clipShape(RoundedRectangle(cornerRadius:18))
                     Text("点击取景画面练习对焦").font(.caption)
-                } else { Button("开启真实取景练习") { practiceCamera = true; camera.start() }.modifier(CameraButton()) }
-                Text(String(format:"%.1f×",sampleZoom)).font(.title.monospacedDigit()); Slider(value:$sampleZoom,in:1...5); Text("试试调整焦段").font(.caption) }.padding().modifier(PaletteSurface())
+                } else { Button("开启真实取景练习") { beginPractice() }.modifier(CameraButton()) }
+                Text(String(format:"%.1f×",sampleZoom)).font(.title.monospacedDigit()); Slider(value:$sampleZoom,in:Double(min(camera.minZoom,camera.maxZoom))...Double(max(camera.minZoom+0.01,camera.maxZoom))); Text("试试调整焦段").font(.caption) }.padding().modifier(PaletteSurface())
         case 2:
             VStack {
-                RoundedRectangle(cornerRadius:18).fill([Color.gray,Color.orange,Color.teal,Color.pink][sampleLook]).frame(height:100).overlay(Image(systemName:"mountain.2").font(.largeTitle))
+                if practiceCamera { practicePreview } else { Button("开启实时滤镜对比") { beginPractice() }.modifier(CameraButton()) }
                 Picker("风格示意",selection:$sampleLook) { ForEach(0..<4) { i in Text(["原色","胶片","CCD","人像"][i]).tag(i) } }.pickerStyle(.segmented)
-                Text("示意色块，并非真实滤镜样张").font(.caption)
+                Text("使用真实取景与相机滤镜，不拍摄或保存照片").font(.caption)
             }.padding().modifier(PaletteSurface())
         case 3:
-            VStack { Text(String(format:"EV %+.1f",sampleExposure)).monospacedDigit(); Slider(value:$sampleExposure,in:-2...2); Text("试试调整曝光补偿").font(.caption) }.padding().modifier(PaletteSurface())
+            VStack { if practiceCamera { practicePreview } else { Button("开启实时曝光练习") { beginPractice() }.modifier(CameraButton()) }; Text(String(format:"EV %+.1f",sampleExposure)).monospacedDigit(); Slider(value:$sampleExposure,in:Double(min(camera.minBias,-0.01))...Double(max(camera.maxBias,0.01))); Text("试试调整曝光补偿").font(.caption) }.padding().modifier(PaletteSurface())
         case 4:
             VStack { ZStack(alignment:sampleDual ? .bottomLeading : .topTrailing) { RoundedRectangle(cornerRadius:16).fill(Color.gray.opacity(0.3)); RoundedRectangle(cornerRadius:10).fill(Color.gray).frame(width:70*insetScale,height:90*insetScale).padding(8).offset(insetOffset).gesture(DragGesture().onChanged { v in insetOffset = CGSize(width:min(0,max(-160,v.translation.width)),height:min(55,max(0,v.translation.height))) }).simultaneousGesture(MagnificationGesture().onChanged { v in insetScale = min(1.4,max(0.6,insetBase*v)) }.onEnded { _ in insetBase = insetScale }) }.frame(height:160); Button("交换画面示意") { withAnimation { sampleDual.toggle() } }.modifier(CameraButton()) }
         case 5:
