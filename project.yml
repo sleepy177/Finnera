@@ -1,0 +1,19 @@
+name: Finnera
+options:
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  Finnera:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.sleepy177.finnera
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSCameraUsageDescription: 拍摄照片
+        INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: 保存照片
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
