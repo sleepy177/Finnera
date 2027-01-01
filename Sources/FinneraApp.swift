@@ -2169,15 +2169,39 @@ struct CameraScreen: View {
         Feedback.selection()
     }
     private var modePicker: some View {
-                    HStack(spacing: 24) {
-                        ForEach([false, true], id: \.self) { video in
-                            Button {
-                                changeMode(video)
-                            } label: {
-                                Text(LocalizedStringKey(video ? "录像" : "照片")).font(.subheadline.weight(.semibold)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 48, minHeight: 44).contentShape(Rectangle())
-                            }.buttonStyle(.plain).accessibilityAddTraits(videoMode == video ? .isSelected : [])
-                        }
-                    }.disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
+        HStack(spacing: 8) {
+            ForEach([false, true], id: \.self) { video in
+                Button { changeMode(video) } label: {
+                    Text(LocalizedStringKey(video ? "录像" : "照片"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(videoMode == video ? .yellow : .white)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(videoMode == video ? .isSelected : [])
+                .disabled(video && !camera.movieAvailable && !dual)
+            }
+            Button {
+                cancelCountdown()
+                withAnimation(motion) {
+                    showPro = false
+                    showPalette = false
+                    showColorFineTune = false
+                    showDial = false
+                }
+                showJournalLibrary = true
+            } label: {
+                Text("手帐")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("打开影像手帐")
+        }
+        .disabled(recordingActive || dualCapture.busy || camera.busy || dualChanging || changing)
     }
 
     private var lookPalette: some View {
@@ -2435,7 +2459,7 @@ struct CameraScreen: View {
                     .modifier(CameraTool(selected: showPro)).accessibilityLabel("专业参数").disabled(dual || dualChanging)
             }
             Spacer(minLength: 0)
-            if camera.movieAvailable || dual { modePicker }
+            modePicker
             Spacer(minLength: 0)
             Button {
                 withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false }
