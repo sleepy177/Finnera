@@ -822,20 +822,23 @@ struct CameraScreen: View {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
                     Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘").disabled(dual || dualChanging || videoMode)
-                    Button { timerSeconds = timerSeconds == 0 ? 3 : timerSeconds == 3 ? 10 : 0 } label: { Label(timerSeconds == 0 ? "关闭" : "\(timerSeconds)s", systemImage: "timer") }.modifier(CameraButton()).accessibilityLabel("定时拍摄").disabled(dual || dualChanging || countdown > 0)
-                    Menu { 
-                        Button("相机默认") { selectedRatio = nil }
-                        Button("1:1") { selectedRatio = 1 }
-                        Button("4:3") { selectedRatio = 3.0 / 4.0 }
-                        Button("3:2") { selectedRatio = 2.0 / 3.0 }
-                        Button("16:9") { selectedRatio = 9.0 / 16.0 }
-                    } label: { Image(systemName: "aspectratio").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄比例").disabled(dual || dualChanging || videoMode)
-                    if camera.movieAvailable {
-                        Button { cancelCountdown(); videoMode.toggle(); if videoMode { look = .natural; tone = 0; chroma = 0; showPalette = false }; camera.setVideoMode(videoMode, quality: camera.videoQuality) } label: { Label(videoMode ? "录像" : "照片", systemImage: videoMode ? "video.fill" : "camera.fill") }.modifier(CameraButton()).disabled(camera.recording || camera.busy || dual || dualChanging)
-                    }
-                    if videoMode && !camera.videoPresets.isEmpty {
-                        Menu { ForEach(camera.videoPresets, id: \.self) { quality in Button(quality) { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } } } label: { Text(camera.videoQuality).font(.caption.monospacedDigit()) }.modifier(CameraButton()).disabled(camera.recording || camera.busy)
-                    }
+                    Menu {
+                        if !videoMode {
+                            Menu("定时拍摄") { ForEach([0, 3, 10], id: \.self) { seconds in Button { timerSeconds = seconds } label: { if timerSeconds == seconds { Label(seconds == 0 ? "关闭" : "\(seconds) 秒", systemImage: "checkmark") } else { Text(seconds == 0 ? "关闭" : "\(seconds) 秒") } } } }.disabled(countdown > 0)
+                            Menu("拍摄比例") {
+                                Button("相机默认") { selectedRatio = nil }
+                                Button("1:1") { selectedRatio = 1 }
+                                Button("4:3") { selectedRatio = 3.0 / 4.0 }
+                                Button("3:2") { selectedRatio = 2.0 / 3.0 }
+                                Button("16:9") { selectedRatio = 9.0 / 16.0 }
+                            }
+                        } else {
+                            Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
+                        }
+                        Toggle("构图网格", isOn: $grid)
+                        Toggle("水平仪", isOn: $showLevel)
+                        Toggle("亮度直方图", isOn: $showHistogram)
+                    } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || camera.busy || dualChanging)
                     if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
@@ -985,6 +988,20 @@ struct CameraScreen: View {
                         }.modifier(CameraButton())
                     }
                 }.padding(4) }.disabled(videoMode)
+                if camera.movieAvailable && !dual {
+                    HStack(spacing: 24) {
+                        ForEach([false, true], id: \.self) { video in
+                            Button {
+                                guard videoMode != video else { return }
+                                cancelCountdown(); videoMode = video
+                                if video { look = .natural; tone = 0; chroma = 0; showPalette = false }
+                                camera.setVideoMode(video, quality: camera.videoQuality)
+                            } label: {
+                                Text(video ? "录像" : "照片").font(.subheadline.weight(videoMode == video ? .semibold : .regular)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 44, minHeight: 44)
+                            }.buttonStyle(.plain).accessibilityAddTraits(videoMode == video ? .isSelected : [])
+                        }
+                    }.disabled(camera.recording || camera.busy || dualChanging)
+                }
                 if !sideControls { captureDock(vertical: false) }
             }.padding(.horizontal, 12).padding(.bottom, 12).padding(.trailing, sideControls ? 100 : 0)
             if sideControls { HStack { Spacer(); captureDock(vertical: true).frame(width: 88).padding(8) }.transition(.opacity) }
@@ -1016,7 +1033,7 @@ struct CameraScreen: View {
                     Text("相机收藏").font(.title2.bold()).padding()
                     Toggle("构图网格", isOn: $grid)
                     Toggle("水平仪", isOn: $showLevel)
-                    Toggle("实时亮度直方图", isOn: $showHistogram).onChange(of: showHistogram) { camera.setHistogramEnabled($0) }
+                    Toggle("实时亮度直方图", isOn: $showHistogram)
                     Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
                         Button {
@@ -1050,7 +1067,7 @@ struct CameraScreen: View {
                     else { withAnimation(motion) { tutorialPage += 1 } }
                 }.modifier(CameraButton())
             }.padding(24).preferredColorScheme(.dark)
-        }.onChange(of: showLevel) { enabled in if enabled && scenePhase == .active { level.start() } else { level.stop() } }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if showLevel { level.start() }; if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { level.stop(); cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
+        }.onChange(of: showHistogram) { camera.setHistogramEnabled($0) }.onChange(of: showLevel) { enabled in if enabled && scenePhase == .active { level.start() } else { level.stop() } }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if showLevel { level.start() }; if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { level.stop(); cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
             if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
             else if phase == .active { if showLevel { level.start() }; if tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() } }
         }
