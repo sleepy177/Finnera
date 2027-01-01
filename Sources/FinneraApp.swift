@@ -45,6 +45,18 @@ enum Look: String, CaseIterable, Codable {
     }
     static let context = CIContext()
     func process(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool = false) -> CIImage {
+        let a = strength.isFinite ? min(max(strength, 0), 1) : 0
+        guard a > 0 else { return raw }
+        let t = tone.isFinite ? min(max(tone, -1), 1) : 0
+        let c = chroma.isFinite ? min(max(chroma, -1), 1) : 0
+        let target = fullLook(raw, strength: 1, tone: t, chroma: c, preview: preview)
+        guard a < 1 else { return target }
+        let mask = CIImage(color: CIColor(red: CGFloat(a), green: CGFloat(a), blue: CGFloat(a), alpha: 1)).cropped(to: raw.extent)
+        return target.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: raw, kCIInputMaskImageKey: mask
+        ]).cropped(to: raw.extent)
+    }
+    private func fullLook(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool) -> CIImage {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return raw }
         if let base = stockBase {
             let profiles: [(Float, Float, Float, CGFloat, CGFloat, CGFloat, CGFloat)] = [
@@ -91,7 +103,7 @@ enum Look: String, CaseIterable, Codable {
             guard profiles.indices.contains(index) else { return raw }
             let p = profiles[index]
             let a = Float(min(max(strength,0),1))
-            let result = base.process(raw, strength: strength, tone: tone, chroma: chroma, preview: preview)
+            let result = base.fullLook(raw, strength: 1, tone: tone, chroma: chroma, preview: preview)
             let grade = CIFilter.colorControls()
             grade.inputImage = result
             grade.saturation = 1 + (p.0 - 1) * a
