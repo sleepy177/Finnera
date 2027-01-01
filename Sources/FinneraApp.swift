@@ -459,6 +459,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private let previewContext = CIContext(options: [.cacheIntermediates: false])
     @Published var portrait = PortraitSettings()
     private let portraitRenderer = PortraitRenderer()
+    @Published var monitoring = Monitoring()
+    private var aids = Monitoring()
     private var previewPortrait = PortraitSettings()
     private var revision = 0
     private var activeRevision = 0
@@ -487,10 +489,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     func updateLiveLook(_ look: Look, strength: Double, tone: Double, chroma: Double) {
         let settings = liveEnabled ? PortraitSettings() : portrait
+        let assists = monitoring
         revision += 1
         let next = revision
-        if !settings.enabled && (strength <= 0 || (look == .natural && tone == 0 && chroma == 0)) { filteredFrame = nil }
-        previewQueue.async { self.activeRevision = next; self.previewPortrait = settings; self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
+        if !assists.enabled && !settings.enabled && (strength <= 0 || (look == .natural && tone == 0 && chroma == 0)) { filteredFrame = nil }
+        previewQueue.async { self.activeRevision = next; self.aids = assists; self.previewPortrait = settings; self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === micOutput {
@@ -514,13 +517,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
         guard now - lastPreviewTime >= 1.0 / (hot ? 12 : 30.5) else { return }
         lastPreviewTime = now
-        let needsFilter = previewPortrait.enabled || previewStrength > 0 && (previewLook != .natural || previewTone != 0 || previewChroma != 0)
+        let needsFilter = aids.enabled || previewPortrait.enabled || previewStrength > 0 && (previewLook != .natural || previewTone != 0 || previewChroma != 0)
         guard needsFilter || histogramEnabled else { return }
         guard previewDelivery.wait(timeout: .now()) == .success else { return }
         let scale = min(1, (hot ? 640 : 1080) / max(raw.extent.width, raw.extent.height))
         let small = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let image = recorded?.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) ?? previewLook.process(portraitRenderer.render(small, settings: previewPortrait, live: true), strength: previewStrength, tone: previewTone, chroma: previewChroma, preview: true)
-        let frame = needsFilter ? previewContext.createCGImage(image, from: image.extent) : nil
+        let frame = needsFilter ? previewContext.createCGImage(aids.overlay(image), from: image.extent) : nil
         var bins: [CGFloat]?
         if histogramEnabled && now - lastHistogramTime >= 0.2 { lastHistogramTime = now; bins = calculateHistogram(image) }
         let values = bins
@@ -701,10 +704,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         adjustDevice { d in d.setExposureTargetBias(min(max(value, d.minExposureTargetBias), d.maxExposureTargetBias), completionHandler: nil) }
     }
     func applyExposure() {
+        locked = false
         let manual = manualExposure, i = iso, t = shutter
         adjustDevice { d in
             if manual && d.isExposureModeSupported(.custom) {
-                let duration = CMTime(seconds: min(max(t, CMTimeGetSeconds(d.activeFormat.minExposureDuration)), CMTimeGetSeconds(d.activeFormat.maxExposureDuration)), preferredTimescale: 1000000)
+                let requested = CMTime(seconds: t, preferredTimescale: 1000000000)
+                let duration = CMTimeMaximum(d.activeFormat.minExposureDuration, CMTimeMinimum(d.activeFormat.maxExposureDuration, requested))
                 d.setExposureModeCustom(duration: duration, iso: min(max(i, d.activeFormat.minISO), d.activeFormat.maxISO), completionHandler: nil)
             } else if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
         }
@@ -748,6 +753,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     deinit { lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) } }
     @Published var busy = false
     @Published var message = ""
+    private let shutterSounds = ShutterSound()
     @Published var development: PrintFrame?
     @Published private(set) var shutterPulse = 0
     private var printGeneration = 0
@@ -779,7 +785,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
-        DispatchQueue.main.async { self.shutterPulse += 1; Feedback.shutter() }
+        let cue = liveCapture ? nil : ShutterSound.Cue.select(captureRecipe)
+        DispatchQueue.main.async {
+            self.shutterPulse += 1
+            self.shutterSounds.play(cue)
+            Feedback.shutter()
+        }
     }
     func start() {
         queue.async { self.wantsRunning = true; self.observeSession() }
@@ -963,10 +974,43 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.configurePreviewConnection()
             self.session.commitConfiguration()
             self.refreshLiveSupport(); self.refreshVideoPresets(); self.configureZoom(d); self.configurePro(d)
-            DispatchQueue.main.async { self.front = next == .front; self.flash = false; self.manualExposure = false; self.activeDevice = d }
+            DispatchQueue.main.async { self.front = next == .front; self.flash = false; self.locked = false; self.activeDevice = d }
+        }
+    }
+    @Published var locked = false
+    @Published var marker: CGPoint?
+    private var markerID = UUID()
+    func showFocus(_ position: CGPoint) {
+        let token = UUID()
+        markerID = token
+        marker = position
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+            if self.markerID == token { self.marker = nil }
+        }
+    }
+    func resetPro() {
+        locked = false
+        manualExposure = false; manualWhiteBalance = false
+        autoFocus(); applyWhiteBalance(); applyExposure(); applyBias(0)
+    }
+    func lockAt(_ point: CGPoint) {
+        guard !manualExposure, stack == .single else { message = "请先切换至标准自动曝光"; return }
+        adjustDevice { d in
+            guard d.isFocusModeSupported(.autoFocus), d.isExposureModeSupported(.autoExpose),
+                  d.isFocusPointOfInterestSupported, d.isExposurePointOfInterestSupported else {
+                DispatchQueue.main.async { self.message = "当前镜头不支持定点锁定" }
+                return
+            }
+            // Single-shot AF and AE lock automatically after convergence.
+            d.focusPointOfInterest = point
+            d.exposurePointOfInterest = point
+            d.focusMode = .autoFocus
+            d.exposureMode = .autoExpose
+            DispatchQueue.main.async { self.locked = true; Feedback.selection() }
         }
     }
     func focusAt(_ point: CGPoint) {
+        locked = false
         let manual = manualExposure
         adjustDevice { d in
             if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }
@@ -1034,8 +1078,14 @@ struct CameraPreview: UIViewRepresentable {
     let device: AVCaptureDevice?
     let onRotation: (CGFloat) -> Void
     let onPreviewRotation: (CGFloat) -> Void
+    var controls: Camera? = nil
+    var switchMode: ((Bool) -> Void)? = nil
     func makeCoordinator() -> Coordinator { Coordinator(onFocus) }
     final class Coordinator: NSObject {
+        weak var camera: Camera?
+        var switchMode: ((Bool) -> Void)?
+        private var initialBias: Float = 0
+        private var horizontal = false
         var action: (CGPoint) -> Void
         var rotation: AnyObject?
         var direction: AnyObject?
@@ -1044,7 +1094,28 @@ struct CameraPreview: UIViewRepresentable {
         init(_ action: @escaping (CGPoint) -> Void) { self.action = action }
         @objc func tap(_ gesture: UITapGestureRecognizer) {
             guard let v = gesture.view as? PreviewView else { return }
+            camera?.showFocus(gesture.location(in: v))
             action(v.preview.captureDevicePointConverted(fromLayerPoint: gesture.location(in: v)))
+        }
+        @objc func hold(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, let v = gesture.view as? PreviewView else { return }
+            let point = gesture.location(in: v)
+            camera?.showFocus(point)
+            camera?.lockAt(v.preview.captureDevicePointConverted(fromLayerPoint: point))
+        }
+        @objc func pan(_ gesture: UIPanGestureRecognizer) {
+            guard let camera, let view = gesture.view else { return }
+            let delta = gesture.translation(in: view)
+            if gesture.state == .began {
+                initialBias = camera.exposureBias
+                horizontal = abs(delta.x) > abs(delta.y)
+            }
+            if horizontal {
+                if gesture.state == .ended && abs(delta.x) > 55 { switchMode?(delta.x < 0) }
+            } else if gesture.state == .changed && !camera.manualExposure && !camera.locked {
+                let value = initialBias - Float(delta.y / 75)
+                camera.applyBias(min(camera.maxBias, max(camera.minBias, value)))
+            }
         }
     }
     func makeUIView(context: Context) -> PreviewView {
@@ -1063,11 +1134,19 @@ struct CameraPreview: UIViewRepresentable {
             )
         }
 #endif
+        if controls != nil {
+            let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
+            pan.maximumNumberOfTouches = 1
+            view.addGestureRecognizer(pan)
+            view.addGestureRecognizer(UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:))))
+        }
         view.preview.videoGravity = .resizeAspectFill
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:))))
         return view
     }
     func updateUIView(_ view: PreviewView, context: Context) {
+        context.coordinator.camera = controls
+        context.coordinator.switchMode = switchMode
         if #unavailable(iOS 17.0), let orientation = view.window?.windowScene?.interfaceOrientation,
            let c = view.preview.connection, c.isVideoOrientationSupported {
             let angle: CGFloat = orientation == .landscapeLeft ? 180 : orientation == .landscapeRight ? 0 : orientation == .portraitUpsideDown ? 270 : 90
@@ -1386,6 +1465,7 @@ struct CameraScreen: View {
     @State private var showBodies = false
     @State private var grid = false
     @AppStorage("finnera.development") private var animatePrint = true
+    @AppStorage(ShutterSound.key) private var shutterEffects = true
     @AppStorage(Feedback.key) private var haptics = true
     @State private var showHistogram = false
     @State private var selectedRatio: CGFloat? = nil
@@ -1484,6 +1564,7 @@ struct CameraScreen: View {
                     Toggle("实时亮度直方图", isOn: $showHistogram)
                     Toggle("拍照显影动画", isOn: $animatePrint)
                     Toggle("触觉反馈", isOn: $haptics)
+                    Toggle("风格快门音效", isOn: $shutterEffects)
                     Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
                         Button {
@@ -1557,14 +1638,20 @@ struct CameraScreen: View {
             }
     }
 
+    private func changeMode(_ video: Bool) {
+        guard videoMode != video, !camera.recording, !camera.busy, !camera.switching,
+              !dualCapture.busy, !dualCapture.recording, !dualChanging, dual || camera.movieAvailable else { return }
+        cancelCountdown()
+        withAnimation(motion) { videoMode = video; showPalette = false }
+        if video { camera.liveEnabled = false }
+        if !dual { camera.setVideoMode(video, quality: camera.videoQuality) }
+        Feedback.selection()
+    }
     private var modePicker: some View {
                     HStack(spacing: 24) {
                         ForEach([false, true], id: \.self) { video in
                             Button {
-                                guard videoMode != video else { return }
-                                cancelCountdown(); videoMode = video
-                                if video { camera.liveEnabled = false; showPalette = false }
-                                if !dual { camera.setVideoMode(video, quality: camera.videoQuality) }
+                                changeMode(video)
                             } label: {
                                 Text(video ? "录像" : "照片").font(.subheadline.weight(videoMode == video ? .semibold : .regular)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 44, minHeight: 44)
                             }.buttonStyle(.plain).accessibilityAddTraits(videoMode == video ? .isSelected : [])
@@ -1619,6 +1706,9 @@ struct CameraScreen: View {
                         Button { camera.setZoom(mark, animated: true) } label: {
                             Text(String(format: "%g×", Double(mark))).font(.caption.monospacedDigit()).frame(minWidth: 44, minHeight: 44)
                         }.buttonStyle(.plain)
+                        .simultaneousGesture(LongPressGesture().onEnded { _ in
+                            withAnimation(motion) { showPro = false; showPalette = false; showDial = true }
+                        })
                         .foregroundColor(abs(log(camera.zoom / mark)) < 0.06 ? .yellow : .white)
                     }
                     Button { withAnimation(motion) { showPro = false; showPalette = false; showDial.toggle() } } label: {
@@ -1688,6 +1778,7 @@ struct CameraScreen: View {
                         Toggle("亮度直方图", isOn: $showHistogram)
                         Toggle("拍照显影动画", isOn: $animatePrint)
                         Toggle("触觉反馈", isOn: $haptics)
+                    Toggle("风格快门音效", isOn: $shutterEffects)
                     } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
                     if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
                     if camera.liveAvailable && !dual && !videoMode {
@@ -1716,6 +1807,22 @@ struct CameraScreen: View {
                 }.padding(8) }
     }
 
+    @ViewBuilder private var captureStatus: some View {
+                if camera.locked && !dual {
+                    Button("AE/AF 锁定 · 解除") { camera.resetPro() }.modifier(CameraButton())
+                } else if !camera.manualExposure && camera.exposureBias != 0 && !dual {
+                    Button(String(format: "EV %+.1f", camera.exposureBias)) { camera.applyBias(0) }.modifier(CameraButton())
+                }
+                if !camera.message.isEmpty {
+                    HStack {
+                        Text(camera.message).font(.subheadline)
+                        if camera.message.contains("允许") || camera.message.contains("麦克风") {
+                            Button("设置") { if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) } }
+                        }
+                        Button { camera.message = "" } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }.accessibilityLabel("关闭提示")
+                    }.padding(.leading,12).modifier(FloatingSurface())
+                }
+    }
     private var controlOverlay: some View {
             GeometryReader { geometry in
                 let region = cameraControlRegion(geometry)
@@ -1733,20 +1840,21 @@ struct CameraScreen: View {
                     }.frame(height: 48, alignment: .bottom).padding(8).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12)).frame(maxWidth: .infinity, alignment: .leading).accessibilityLabel("实时亮度直方图")
                 }
                 Spacer()
-                if !camera.message.isEmpty { Text(camera.message).padding(10).background(.regularMaterial, in: Capsule()) }
+                captureStatus
                 if showDial {
                 zoomDial
                 }
-                if !dual { zoomStops }
+                if !dual && !(sideControls && (showPro || showPalette || showDial)) { zoomStops }
                 if showPro {
                     FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
                         .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 if showPalette && showColorFineTune && !dual {
+                    if sideControls { Button("返回风格") { showColorFineTune = false } }
                     FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: sideControls)
                         .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
-                if showPalette && !dual && !camera.liveEnabled {
+                if showPalette && !dual && !camera.liveEnabled && !(sideControls && showColorFineTune) {
                 lookPalette
                 }
                 if camera.movieAvailable || dual {
@@ -1763,7 +1871,7 @@ struct CameraScreen: View {
         GeometryReader { proxy in
             let size = Framing.fit(proxy.size, ratio: dual ? nil : effectiveRatio)
             ZStack {
-                CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle)
+                CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle, controls: camera, switchMode: changeMode)
                     .gesture(MagnificationGesture().onChanged { value in
                         if pinchStart == nil { pinchStart = camera.zoom }
                         camera.setZoom((pinchStart ?? 1) * value, animated: false)
@@ -1772,6 +1880,10 @@ struct CameraScreen: View {
                     GeometryReader { geo in
                         Image(decorative: frame, scale: 1).resizable().scaledToFill().frame(width: geo.size.width, height: geo.size.height).clipped()
                     }.allowsHitTesting(false)
+                }
+                if let point = camera.marker, !dual {
+                    RoundedRectangle(cornerRadius: 8).stroke(Color.yellow, lineWidth: 1.5)
+                        .frame(width: 58, height: 58).position(point).allowsHitTesting(false)
                 }
                 if grid && !dual {
                     GeometryReader { geo in
@@ -1845,6 +1957,7 @@ struct CameraScreen: View {
             .onChange(of: camera.stack) { mode in
                 if mode != .single { camera.flash = false; camera.manualExposure = false; camera.applyExposure() }
             }
+            .onChange(of: camera.monitoring) { _ in refreshLiveLook() }
             .onChange(of: camera.portrait) { _ in refreshLiveLook() }
             .onChange(of: camera.liveEnabled) { _ in refreshLiveLook() }
             .onChange(of: look) { _ in refreshLiveLook() }
@@ -2118,6 +2231,11 @@ private struct FinneraProPanel: View {
                             Button("关闭人像处理") { camera.portrait = PortraitSettings() }
                         }
                     }
+                    if camera.dataVideo {
+                        Toggle("高光警示", isOn: $camera.monitoring.clipping)
+                        Toggle("峰值对焦", isOn: $camera.monitoring.peaking)
+                    }
+                    Button("恢复自动参数") { camera.resetPro() }
                     Section(header: Text("曝光")) {
                         if camera.maxBias > camera.minBias && !camera.manualExposure {
                             Text(String(format: "EV %+.1f", camera.exposureBias))
