@@ -1923,6 +1923,7 @@ struct CameraScreen: View {
     @StateObject private var camera = Camera()
     @State private var showJournal = false
     @State private var showJournalLibrary = false
+    @State private var showBlankJournal = false
     @State private var showLibrary = false
     @State private var reviewMovie = false
     @State private var burst = false
@@ -2190,7 +2191,7 @@ struct CameraScreen: View {
                     showColorFineTune = false
                     showDial = false
                 }
-                showJournalLibrary = true
+                showBlankJournal = true
             } label: {
                 Text("手帐")
                     .font(.subheadline.weight(.semibold))
@@ -2766,6 +2767,12 @@ struct CameraScreen: View {
     private var presentedCamera: some View {
         cameraLayers
             .sheet(isPresented: $showJournalLibrary) { JournalLibrary() }
+            .fullScreenCover(isPresented: $showBlankJournal) {
+                JournalEditor(photo: UIGraphicsImageRenderer(size: CGSize(width: 3, height: 4)).image { context in
+                    UIColor.white.setFill()
+                    context.fill(CGRect(x: 0, y: 0, width: 3, height: 4))
+                }, captureDate: Date(), captureLocation: nil, startsBlank: true, appPhoto: camera.thumbnail.map { UIImage(cgImage: $0) })
+            }
             .sheet(isPresented: $reviewMovie) {
                 if let url = camera.pendingMovie { MovieDraftView(camera: camera, url: url) }
             }
@@ -2784,7 +2791,7 @@ struct CameraScreen: View {
         tutorialDone = true
         if scenePhase == .active && !dual { camera.start() }
     }
-    private var browsing: Bool { showLibrary || showJournalLibrary || reviewMovie || showPhoto }
+    private var browsing: Bool { showLibrary || showJournalLibrary || showBlankJournal || reviewMovie || showPhoto }
     private var monitoredCamera: some View {
         presentedCamera
             .onChange(of: browsing) { visible in
