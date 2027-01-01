@@ -46,22 +46,20 @@ enum Look: String, CaseIterable {
             temp.targetNeutral = CIVector(x: 6500 + CGFloat(amount) * (self == .cool || self == .ccd ? 900 : -900), y: 0)
             result = temp.outputImage ?? result
         }
-        if self == .film || self == .ccd || self == .negative {
+        if self == .film || self == .negative {
+            // Display-referred approximation; not a measured negative-to-scan transform.
+            result = FilmResponse.apply(result, vivid: self == .negative, amount: amount)
+        }
+        if self == .ccd {
             let response = CIFilter.toneCurve()
             response.inputImage = result
             let a = CGFloat(amount)
-            response.point0 = CGPoint(x: 0, y: (self == .ccd ? 0.005 : 0.035) * a)
-            response.point1 = CGPoint(x: 0.25, y: 0.25 + (self == .ccd ? -0.035 : 0.015) * a)
+            response.point0 = CGPoint(x: 0, y: 0.005 * a)
+            response.point1 = CGPoint(x: 0.25, y: 0.25 - 0.035 * a)
             response.point2 = CGPoint(x: 0.5, y: 0.5 + 0.015 * a)
-            response.point3 = CGPoint(x: 0.75, y: 0.75 + (self == .ccd ? 0.045 : 0.02) * a)
-            response.point4 = CGPoint(x: 1, y: 1 - (self == .ccd ? 0.005 : 0.045) * a)
+            response.point3 = CGPoint(x: 0.75, y: 0.75 + 0.045 * a)
+            response.point4 = CGPoint(x: 1, y: 1 - 0.005 * a)
             result = response.outputImage ?? result
-            let matrix = CIFilter.colorMatrix()
-            matrix.inputImage = result
-            matrix.rVector = CIVector(x: 1 + 0.035 * a, y: -0.015 * a, z: 0, w: 0)
-            matrix.gVector = CIVector(x: 0, y: 1 - 0.015 * a, z: 0.012 * a, w: 0)
-            matrix.bVector = CIVector(x: 0.015 * a, y: 0, z: 1 - 0.025 * a, w: 0)
-            result = matrix.outputImage ?? result
         }
         if self == .portrait || self == .soft {
             let smooth = result.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": 0.015 * amount, "inputSharpness": 0.55])
@@ -119,6 +117,42 @@ enum Look: String, CaseIterable {
             }
         }
         return result.cropped(to: extent)
+    }
+}
+
+// Independent RGB response, cached 33^3 cube. The density endpoints are
+// approximate readings of Kodak E-4046A; the display mapping is provisional.
+enum FilmResponse {
+    private static let gentle = cube(vivid: false)
+    private static let vivid = cube(vivid: true)
+    private static func cube(vivid: Bool) -> Data {
+        let n = 33
+        var values = [Float]()
+        values.reserveCapacity(n*n*n*4)
+        func response(_ x: Float, _ gamma: Float) -> Float {
+            let h = log10(max(x, 0.0001) / 0.18)
+            let toe: Float = vivid ? -1.65 : -1.9
+            let shoulder: Float = vivid ? 0.95 : 1.15
+            func softplus(_ v: Float) -> Float { log1p(exp(min(v, 30))) }
+            let density = (softplus((h-toe)*4) - softplus((h-shoulder)*4)) / 4
+            let d0 = (softplus((-4-toe)*4) - softplus((-4-shoulder)*4)) / 4
+            let d1 = (softplus((log10(1/0.18)-toe)*4) - softplus((log10(1/0.18)-shoulder)*4)) / 4
+            return pow(max(0, min(1, (density-d0)/max(0.001,d1-d0))), gamma)
+        }
+        for b in 0..<n { for g in 0..<n { for r in 0..<n {
+            let rf = Float(r)/Float(n-1), gf = Float(g)/Float(n-1), bf = Float(b)/Float(n-1)
+            values += [response(rf, vivid ? 1.08 : 1.02), response(gf, 1.0), response(bf, vivid ? 0.96 : 1.04), 1]
+        }}}
+        return values.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+    static func apply(_ image: CIImage, vivid isVivid: Bool, amount: Float) -> CIImage {
+        let filter = CIFilter.colorCube()
+        filter.inputImage = image
+        filter.cubeDimension = 33
+        filter.cubeData = isVivid ? vivid : gentle
+        guard let mapped = filter.outputImage else { return image }
+        let weighted = mapped.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(amount))])
+        return weighted.composited(over: image).cropped(to: image.extent)
     }
 }
 
