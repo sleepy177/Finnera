@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 /// Point sizes. All positions are relative to the safe content region of this window.
 enum StudioMetrics {

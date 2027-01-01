@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 // Freeform board: independent objects in a shared world coordinate system.
 struct FreeJournalItem: Codable, Identifiable, Equatable {

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 enum StillEncoding: String, Codable, CaseIterable {
     case jpeg = "JPEG", heif = "HEIF", bayer = "RAW + JPEG", proRaw = "ProRAW + HEIF"
