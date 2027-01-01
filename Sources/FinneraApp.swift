@@ -437,6 +437,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard !unsaved else { message = "请先处理上一张照片"; return }
         shotDate = Date(); shotLocation = captureLocation.current
         fused = nil; recipe = Recipe(); photo = data; original = data; unsaved = true
+        showDevelopment(data, ratio: nil)
         do { try persistDraft(data, original: data) } catch { message = error.localizedDescription }
     }
     func acceptDualMovie(_ url: URL) {
@@ -557,6 +558,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private static var draftURL: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("FinneraDraft.plist") }
     override init() {
         super.init()
+        defer { if photo != nil && thumbnail == nil { updateThumbnail() } }
         captureLocation.enable(UserDefaults.standard.bool(forKey:"finnera.location.enabled"))
         if FileManager.default.fileExists(atPath: Self.movieDraftURL.path) { pendingMovie = Self.movieDraftURL }
         if let data = try? Data(contentsOf: Self.draftURL), let draft = try? PropertyListDecoder().decode([String: Data].self, from: data), let image = draft["photo"] {
@@ -627,7 +629,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard ready, value.isFinite else { return }
         let target = min(max(value, minZoom), maxZoom)
         if let mark = stops.first(where: { abs(log(target / $0)) < 0.025 }), abs(log(lastZoomTick / mark)) > 0.025 {
-            UISelectionFeedbackGenerator().selectionChanged()
+            Feedback.selection()
             lastZoomTick = mark
         } else if abs(log(target / lastZoomTick)) > 0.08 { lastZoomTick = target }
         queue.async {
@@ -746,7 +748,39 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     deinit { lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) } }
     @Published var busy = false
     @Published var message = ""
-    @Published var photo: Data?
+    @Published var development: PrintFrame?
+    @Published private(set) var shutterPulse = 0
+    private var printGeneration = 0
+    @Published private(set) var thumbnail: CGImage?
+    @Published var photo: Data? {
+        didSet { updateThumbnail() }
+    }
+    func cancelDevelopment() {
+        printGeneration += 1
+        development = nil
+    }
+    private func updateThumbnail() {
+        cancelDevelopment()
+        guard let photo else { thumbnail = nil; return }
+        DispatchQueue.global(qos: .utility).async {
+            let thumb = PrintFrame.thumbnail(photo, limit: 160)
+            DispatchQueue.main.async { if self.photo == photo { self.thumbnail = thumb } }
+        }
+    }
+    private func showDevelopment(_ data: Data, ratio: CGFloat?) {
+        guard UserDefaults.standard.object(forKey: "finnera.development") as? Bool ?? true else { return }
+        let generation = printGeneration
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let image = PrintFrame.thumbnail(data, limit: 1440) else { return }
+            DispatchQueue.main.async {
+                guard self.printGeneration == generation else { return }
+                self.development = PrintFrame(image: image, ratio: ratio)
+            }
+        }
+    }
+    func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
+        DispatchQueue.main.async { self.shutterPulse += 1; Feedback.shutter() }
+    }
     func start() {
         queue.async { self.wantsRunning = true; self.observeSession() }
         AVCaptureDevice.requestAccess(for: .video) { allowed in
@@ -783,10 +817,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
     }
-    func stop(completion: (() -> Void)? = nil) { ready = false; queue.async { self.wantsRunning = false; self.stopStream(); if self.movieOutput.isRecording { self.movieOutput.stopRecording() }; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
+    func stop(completion: (() -> Void)? = nil) { cancelDevelopment(); ready = false; queue.async { self.wantsRunning = false; self.stopStream(); if self.movieOutput.isRecording { self.movieOutput.stopRecording() }; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) {
         guard ready, !busy, !switching, !recording else { return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
+        cancelDevelopment()
         shotDate = Date(); shotLocation = captureLocation.current
         busy = true; message = ""
         let mode = stack
@@ -870,6 +905,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.recipe = snapshot
                 self.fused = master
                 self.photo = data ?? original
+                self.showDevelopment(data ?? original, ratio: snapshot.ratio)
                 self.original = original
                 self.unsaved = true
                 do { try self.persistDraft(data ?? original, original: original) }
@@ -901,6 +937,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.pairedDraft = true
                 try self.persistDraft(still, original: still)
                 self.photo = still; self.original = still; self.unsaved = true; self.message = "实况照片已拍摄"
+                self.showDevelopment(still, ratio: nil)
             } catch { self.pairedDraft = false; self.acceptDualPhoto(still); self.message = error.localizedDescription }
         }
     }
@@ -980,7 +1017,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 DispatchQueue.main.async {
                     self.busy = false
                     self.message = success ? "已保存到相册" : (error?.localizedDescription ?? "保存失败")
-                    if success { self.unsaved = false; self.pairedDraft = false; do { try self.removeDraft(); if let paired = paired { try FileManager.default.removeItem(at: paired) } } catch { self.message = "照片已保存，但草稿清理失败" }; UINotificationFeedbackGenerator().notificationOccurred(.success) }
+                    if success { self.unsaved = false; self.pairedDraft = false; do { try self.removeDraft(); if let paired = paired { try FileManager.default.removeItem(at: paired) } } catch { self.message = "照片已保存，但草稿清理失败" }; if Feedback.enabled { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
                 }
             }
         }
@@ -1348,6 +1385,8 @@ struct CameraScreen: View {
     @State private var bodyStyle = CameraBody.modern
     @State private var showBodies = false
     @State private var grid = false
+    @AppStorage("finnera.development") private var animatePrint = true
+    @AppStorage(Feedback.key) private var haptics = true
     @State private var showHistogram = false
     @State private var selectedRatio: CGFloat? = nil
     private var effectiveRatio: CGFloat? { (videoMode || camera.liveEnabled) ? nil : (selectedRatio ?? (bodyStyle == .modern ? nil : bodyStyle.ratio)) }
@@ -1424,8 +1463,8 @@ struct CameraScreen: View {
     private func refreshLiveLook() { camera.updateLiveLook(look, strength: strength, tone: tone, chroma: chroma) }
     private func captureDock(vertical: Bool) -> some View {
         AnyCameraStack(vertical: vertical) {
-            if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
-                        Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
+            if let image = camera.thumbnail {
+                        Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
                     } else { Color.clear.frame(width: 44, height: 44) }
                     Spacer(minLength: 8)
                     Button { if dual { if videoMode { if camera.pendingMovie == nil { dualCapture.view?.toggleMovie() } else { camera.message = "请先保存上一段录像" } } else if !camera.unsaved { dualCapture.view?.takePhoto() } else { camera.message = "请先处理上一张照片" } } else if videoMode { camera.toggleRecording() } else { triggerShutter() } } label: {
@@ -1443,6 +1482,8 @@ struct CameraScreen: View {
                     Toggle("构图网格", isOn: $grid)
                     Toggle("水平仪", isOn: $showLevel)
                     Toggle("实时亮度直方图", isOn: $showHistogram)
+                    Toggle("拍照显影动画", isOn: $animatePrint)
+                    Toggle("触觉反馈", isOn: $haptics)
                     Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
                         Button {
@@ -1482,7 +1523,7 @@ struct CameraScreen: View {
                             Text([exif[kCGImagePropertyExifLensModel as String].map{String(describing:$0)},exif[kCGImagePropertyExifFNumber as String].map{"ƒ/"+String(describing:$0)},exif[kCGImagePropertyExifExposureTime as String].map{String(describing:$0)+" s"},exif[kCGImagePropertyExifISOSpeedRatings as String].map{"ISO "+String(describing:$0)}].compactMap{$0}.joined(separator:" · ")).font(.caption)
                         }
                         if let data = camera.photo, let source = CGImageSourceCreateWithData(data as CFData,nil), let props = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] {
-                            Text("\(props[kCGImagePropertyPixelWidth as String] ?? "—") × \(props[kCGImagePropertyPixelHeight as String] ?? "—") · \(ByteCountFormatter.string(fromByteCount:Int64(data.count),countStyle:.file))").font(.caption)
+                            Text("\(props[kCGImagePropertyPixelWidth as String] as? Int ?? 0) × \(props[kCGImagePropertyPixelHeight as String] as? Int ?? 0) · \(ByteCountFormatter.string(fromByteCount:Int64(data.count),countStyle:.file))").font(.caption)
                         }
                         if let exif = camera.shotProperties[kCGImagePropertyExifDictionary as String] as? [String:Any], let focal = exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] { Text("等效焦距 \(String(describing:focal)) mm").font(.caption) }
                         if let l = camera.shotLocation {
@@ -1645,6 +1686,8 @@ struct CameraScreen: View {
                     Toggle("构图网格", isOn: $grid)
                         Toggle("水平仪", isOn: $showLevel)
                         Toggle("亮度直方图", isOn: $showHistogram)
+                        Toggle("拍照显影动画", isOn: $animatePrint)
+                        Toggle("触觉反馈", isOn: $haptics)
                     } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
                     if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
                     if camera.liveAvailable && !dual && !videoMode {
@@ -1751,6 +1794,12 @@ struct CameraScreen: View {
             Color.black.ignoresSafeArea()
             viewfinder
             if dual { DualPreview(bridge: dualCapture, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start(); camera.setVideoMode(videoMode, quality: camera.videoQuality) }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
+            if animatePrint && !videoMode && scenePhase == .active, let print = camera.development {
+                DevelopmentPreview(frame: print) {
+                    if camera.development?.id == print.id { camera.cancelDevelopment() }
+                }.id(print.id)
+            }
+            ShutterCurtain(pulse: camera.shutterPulse)
             if let framingRatio = effectiveRatio, !dual { FinneraFramingOverlay(ratio: framingRatio, style: bodyStyle).ignoresSafeArea() }
             if let start = recordingStarted, camera.recording || dualCapture.recording { FinneraRecordingBadge(start: start, elapsed: camera.recording && camera.dataVideo ? camera.movieSeconds : nil) }
             if countdown > 0 { Text("\(countdown)").font(.system(size: 84, weight: .semibold, design: .rounded)).foregroundColor(.white).shadow(radius: 8).allowsHitTesting(false) }
@@ -1782,6 +1831,8 @@ struct CameraScreen: View {
     }
     private var monitoredCamera: some View {
         presentedCamera
+            .onChange(of: animatePrint) { if !$0 { camera.cancelDevelopment() } }
+            .onChange(of: videoMode) { _ in camera.cancelDevelopment() }
             .onChange(of: showHistogram) { camera.setHistogramEnabled($0) }
             .onChange(of: showLevel) { enabled in
                 if enabled && scenePhase == .active { level.start() } else { level.stop() }
@@ -1942,12 +1993,12 @@ private struct FinneraTutorial: View {
             }
         }.padding(24).preferredColorScheme(.dark)
         .onChange(of:page) { value in
-            UISelectionFeedbackGenerator().selectionChanged()
+            Feedback.selection()
             endPractice()
         }
         .onChange(of:sampleZoom) { value in if practiceCamera && page == 1 { camera.setZoom(CGFloat(value),animated:false) } }
         .onChange(of:sampleExposure) { value in if practiceCamera && page == 3 { camera.applyBias(Float(value)) } }
-        .onChange(of:sampleLook) { value in if practiceCamera && page == 2 { camera.updateLiveLook([.natural,.film,.ccd,.portrait][value],strength:1,tone:0,chroma:0); UISelectionFeedbackGenerator().selectionChanged() } }
+        .onChange(of:sampleLook) { value in if practiceCamera && page == 2 { camera.updateLiveLook([.natural,.film,.ccd,.portrait][value],strength:1,tone:0,chroma:0); Feedback.selection() } }
     }
     private func beginPractice() {
         originalZoom = camera.zoom; originalBias = camera.exposureBias
