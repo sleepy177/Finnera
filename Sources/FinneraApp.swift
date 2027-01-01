@@ -2774,10 +2774,7 @@ struct CameraScreen: View {
         cameraLayers
             .sheet(isPresented: $showJournalLibrary) { JournalLibrary() }
             .fullScreenCover(isPresented: $showBlankJournal) {
-                JournalEditor(photo: UIGraphicsImageRenderer(size: CGSize(width: 3, height: 4)).image { context in
-                    UIColor.white.setFill()
-                    context.fill(CGRect(x: 0, y: 0, width: 3, height: 4))
-                }, captureDate: Date(), captureLocation: nil, startsBlank: true, appPhoto: camera.unsaved ? camera.photo.flatMap { UIImage(data: $0) } : nil)
+                FreeJournalBoard(recent: camera.unsaved ? camera.photo.flatMap { UIImage(data: $0) } : nil)
             }
             .sheet(isPresented: $reviewMovie) {
                 if let url = camera.pendingMovie { MovieDraftView(camera: camera, url: url) }
