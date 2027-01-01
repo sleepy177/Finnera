@@ -144,7 +144,7 @@ struct CameraScreen: View {
     @State private var confirmDiscard = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var motion: Animation { reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.86) }
+    private var motion: Animation { StudioMotion.panel(reduceMotion) }
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     private var sideControls: Bool { verticalSizeClass == .compact }
     private func cameraControlRegion(_ geometry: GeometryProxy) -> CGRect {
@@ -528,7 +528,7 @@ struct CameraScreen: View {
                         Toggle("触觉反馈", isOn: $haptics)
                     Toggle("风格快门音效", isOn: $shutterEffects)
                     } label: { toolIcon("ellipsis") }
-                        .modifier(CameraMenuStyle()).modifier(CameraTool()).accessibilityLabel("拍摄设置")
+                        .menuStyle(.button).modifier(CameraTool()).accessibilityLabel("拍摄设置")
                         .disabled(recordingActive || changing)
     }
 
@@ -996,52 +996,6 @@ struct CameraScreen: View {
             }
     }
 }
-private struct CameraGlassGroup: ViewModifier {
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            GlassEffectContainer(spacing: 8) { content }
-        } else { content }
-    }
-}
-struct CameraButton: ViewModifier {
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.buttonStyle(.glass).buttonBorderShape(.capsule).controlSize(.regular)
-        } else {
-            content.padding(10).background(.regularMaterial, in: Capsule()).buttonStyle(.plain)
-        }
-    }
-}
-struct FloatingSurface: ViewModifier {
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) { content.glassEffect(.regular, in: Capsule()) }
-        else { content.background(.regularMaterial, in: Capsule()) }
-    }
-}
-
-struct SoftCameraEdges: ViewModifier {
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) { content.scrollEdgeEffectStyle(.soft, for: [.top, .bottom]) }
-        else { content }
-    }
-}
-
-struct PaletteSurface: ViewModifier {
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) { content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 28)) }
-        else { content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28)) }
-    }
-}
-struct ShutterMotion: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.91 : 1)
-            .opacity(configuration.isPressed ? 0.78 : 1)
-            .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 0.72), value: configuration.isPressed)
-    }
-}
-
 struct AnyCameraStack<Content: View>: View {
     let vertical: Bool
     let content: Content

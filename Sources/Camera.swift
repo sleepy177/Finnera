@@ -523,28 +523,35 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var minZoom: CGFloat = 1
     @Published var maxZoom: CGFloat = 1
     @Published var stops: [CGFloat] = [1]
+    @Published private(set) var zoomScaleModel = ZoomScale(minimum: 1, maximum: 1, multiplier: 1, switches: [])
     private var zoomScale: CGFloat = 1
     private var zoomObservation: NSKeyValueObservation?
     private var lastZoomTick: CGFloat = 1
     private func configureZoom(_ device: AVCaptureDevice, reset: Bool = true) {
         let switches = device.virtualDeviceSwitchOverVideoZoomFactors.map { CGFloat(truncating: $0) }
-        let scale: CGFloat = device.constituentDevices.first?.deviceType == .builtInUltraWideCamera ? (switches.first ?? 2) : 1
+        let multiplier: CGFloat
+        if #available(iOS 18, *), device.displayVideoZoomFactorMultiplier > 0 {
+            multiplier = device.displayVideoZoomFactorMultiplier
+        } else if device.constituentDevices.first?.deviceType == .builtInUltraWideCamera {
+            multiplier = 1 / max(1, switches.first ?? 1)
+        } else { multiplier = 1 }
+        let model = ZoomScale(minimum: device.minAvailableVideoZoomFactor, maximum: device.maxAvailableVideoZoomFactor,
+                              multiplier: multiplier, switches: switches)
+        let scale = 1 / multiplier
         zoomScale = scale
-        let low = device.minAvailableVideoZoomFactor / scale
-        let high = min(device.maxAvailableVideoZoomFactor / scale, 15)
-        let marks = Array(Set(([low, 1, 2] + switches.map { $0 / scale }).filter { $0 >= low && $0 <= high })).sorted()
+        zoomObservation?.invalidate()
         if reset, (try? device.lockForConfiguration()) != nil {
             device.videoZoomFactor = min(max(scale, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
             device.unlockForConfiguration()
         }
-        DispatchQueue.main.async { self.minZoom = low; self.maxZoom = high; self.stops = marks; self.flashAvailable = device.hasFlash }
+        DispatchQueue.main.async { self.zoomScaleModel = model; self.minZoom = model.lower; self.maxZoom = model.upper; self.stops = model.stops; self.flashAvailable = device.hasFlash }
         zoomObservation = device.observe(\.videoZoomFactor, options: [.initial, .new]) { [weak self] d, _ in
             let value = d.videoZoomFactor / scale
             DispatchQueue.main.async { self?.zoom = value }
         }
     }
     func setZoom(_ value: CGFloat, animated: Bool) {
-        guard ready, !switching, value.isFinite else { return }
+        guard ready, !switching, value.isFinite, value > 0 else { return }
         let target = min(max(value, minZoom), maxZoom)
         if let mark = stops.first(where: { abs(log(target / $0)) < 0.025 }), abs(log(lastZoomTick / mark)) > 0.025 {
             Feedback.selection()

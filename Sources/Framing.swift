@@ -1,11 +1,13 @@
 import Foundation
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 
 enum Framing {
     // Ratios are short side / long side, independent of device orientation.
-    static func fit(_ size: CGSize, ratio: CGFloat?) -> CGSize {
-        guard let ratio, ratio > 0 else { return size }
-        let aspect = size.width > size.height ? 1 / ratio : ratio
+    static func fit(_ size: CGSize, ratio: CGFloat?, landscape: Bool? = nil) -> CGSize {
+        guard let ratio, ratio.isFinite, ratio > 0 else { return size }
+        let aspect = (landscape ?? (size.width > size.height)) ? 1 / ratio : ratio
         let width = min(size.width, size.height * aspect)
         return CGSize(width: width, height: width / aspect)
     }

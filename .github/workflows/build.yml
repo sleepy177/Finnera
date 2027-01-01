@@ -39,6 +39,8 @@ jobs:
           "$RUNNER_TEMP/framing"
       - name: Test local archive and board recovery
         run: |
+          xcrun swiftc Sources/StudioGeometry.swift Sources/Framing.swift Tests/StudioGeometryTests.swift -o "$RUNNER_TEMP/geometry"
+          "$RUNNER_TEMP/geometry"
           xcrun swiftc Sources/MediaStore.swift Tests/MediaStoreTests.swift -o "$RUNNER_TEMP/media"
           "$RUNNER_TEMP/media"
           xcrun swiftc Sources/JournalBoardModel.swift Tests/JournalBoardTests.swift -o "$RUNNER_TEMP/board"

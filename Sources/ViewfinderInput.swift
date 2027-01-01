@@ -58,9 +58,11 @@ struct ViewfinderInput: UIViewRepresentable {
             guard let camera else { return }
             if gesture.state == .began { initialZoom = camera.zoom }
             if gesture.state == .changed {
-                let scale = max(0.01, gesture.scale)
-                let target = initialZoom * exp(log(scale) * 0.82)
+                let target = camera.zoomScaleModel.pinch(from: initialZoom, scale: gesture.scale)
                 camera.setZoom(target, animated: false)
+            } else if gesture.state == .ended {
+                let target = camera.zoomScaleModel.pinch(from: initialZoom, scale: gesture.scale)
+                camera.setZoom(camera.zoomScaleModel.snapped(target), animated: true)
             }
         }
         @objc private func pan(_ gesture: UIPanGestureRecognizer) {
@@ -76,24 +78,6 @@ struct ViewfinderInput: UIViewRepresentable {
                 camera.applyBias(min(camera.maxBias, max(camera.minBias, initialBias - Float(delta.y / 75))))
             }
         }
-    }
-}
-
-struct CameraTool: ViewModifier {
-    var selected = false
-    func body(content: Content) -> some View {
-        content.buttonStyle(.plain).font(.system(size: 18, weight: .medium))
-            .foregroundColor(selected ? .yellow : .white).tint(selected ? .yellow : .white)
-            .frame(width: 44, height: 44)
-            .modifier(FloatingSurface())
-            .contentShape(Circle())
-    }
-}
-
-struct CameraMenuStyle: ViewModifier {
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 16, *) { content.menuStyle(.button) }
-        else { content }
     }
 }
 
