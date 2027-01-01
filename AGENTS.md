@@ -16,3 +16,5 @@ Support iPhone Duo inner/outer displays and resizing, side controls for compact 
 - Remaining: actual SDK signature audit, lifecycle and session handoff, preview/capture framing, durable unsaved photo recovery, live filtering, MultiCam still/video outputs and physical-device tests. Current MultiCam is preview only.
 
 - Commit 5d41f019ad329d4523472c26e0c41505dd49a9b7: atomic local draft persistence and launch recovery, draft cleanup, scene-phase stop/restart, dual-preview pinch sizing. Source changes only; compile and device tests pending. Draft disk I/O currently on main queue; background dual handoff and cleanup failure recovery need further hardening. MultiCam still/video remains unimplemented.
+
+- Commits 92e81406494719c2cd2eef7c83b272b7c0970815 and 3cbb4fe4d1ac4ef57a036bf91fa2b81bcc00ea06: live video data output, shared CI color pipeline, 24fps/960px preview processing cap, rotation callback, ratio guide geometry. Grain excluded from live preview. Exact sensor-to-preview crop parity, legacy rotation, front mirror parity, frame latency and device performance remain unverified. No device build evidence.
