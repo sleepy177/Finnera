@@ -162,7 +162,7 @@ struct JournalEditor: View {
             }
          }
          .sheet(isPresented: $picking) {
-            JournalPicker { images in
+            JournalPicker(limit: replaceExtras ? 3 : 3 - extras.count) { images in
                 if !images.isEmpty {
                     if replaceExtras {
                         extras.removeAll(); extraBytes.removeAll()
@@ -308,10 +308,11 @@ struct JournalEditor: View {
 }
 
 struct JournalPicker: UIViewControllerRepresentable {
+    var limit = 100
     let completion: ([UIImage])->Void
     func makeCoordinator() -> Coordinator { Coordinator(completion) }
     func makeUIViewController(context:Context) -> PHPickerViewController {
-        var config = PHPickerConfiguration(); config.filter = .images; config.selectionLimit = 0
+        var config = PHPickerConfiguration(); config.filter = .images; config.selectionLimit = max(1, limit); config.selection = .ordered
         let picker = PHPickerViewController(configuration:config); picker.delegate = context.coordinator; return picker
     }
     func updateUIViewController(_ uiViewController:PHPickerViewController,context:Context) {}
@@ -431,7 +432,7 @@ struct JournalLibrary: View {
                 newPhoto = nil
             }
         }) {
-            JournalPicker { images in newPhoto = images.first; picking = false }
+            JournalPicker(limit: 1) { images in newPhoto = images.first; picking = false }
         }
         .sheet(item: $entry, onDismiss: refresh) { item in
             JournalEditor(photo: item.cover, captureDate: item.date, captureLocation: item.location,
@@ -543,7 +544,7 @@ struct JournalAppPhotoPicker: View {
     @State private var loading = false
     @State private var error = ""
     var body: some View {
-        NavigationStack {
+        NavigationView {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 4)], spacing: 4) {
                     if let recent {
@@ -581,8 +582,8 @@ struct JournalAppPhotoPicker: View {
                     }.disabled(loading || (selected.isEmpty && !useRecent))
                 }
             }
-            .task { files = JournalCaptureArchive.files() }
-        }
+            .task { files = await Task.detached { JournalCaptureArchive.files() }.value }
+        }.navigationViewStyle(.stack).interactiveDismissDisabled(loading)
     }
     private func tile(_ image: UIImage, chosen: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -777,7 +778,7 @@ struct FreeJournalBoard: View {
                 }.padding(12)
             }
             .clipped()
-            .simultaneousGesture(MagnifyGesture().updating($zoomDelta) { value, state, _ in if !drawingMode { state = value.magnification } }.onEnded { value in if !drawingMode { zoom = min(8, max(0.1, zoom * value.magnification)) } })
+            .simultaneousGesture(MagnificationGesture().updating($zoomDelta) { value, state, _ in if !drawingMode { state = value } }.onEnded { value in if !drawingMode { zoom = min(8, max(0.1, zoom * value)) } })
         }
         .sheet(isPresented: $cropEditor) {
             VStack(spacing: 16) {
@@ -789,7 +790,7 @@ struct FreeJournalBoard: View {
                 Slider(value: $cropX, in: -1...1) { Text("水平位置") }
                 Slider(value: $cropY, in: -1...1) { Text("垂直位置") }
                 Button("应用") { if let id = selected { mutate(id) { $0.crop = cropValue; $0.cropX = cropX; $0.cropY = cropY } }; cropEditor = false }
-            }.padding(24).presentationDetents([.medium])
+            }.padding(24)
         }
         .sheet(isPresented: $opacityEditor) {
             VStack(spacing: 24) {
@@ -797,7 +798,7 @@ struct FreeJournalBoard: View {
                 Slider(value: $opacityValue, in: 0...1)
                 Text("\(Int(opacityValue * 100))%").monospacedDigit()
                 Button("应用") { if let id = selected { mutate(id) { $0.opacity = opacityValue } }; opacityEditor = false }
-            }.padding(24).presentationDetents([.height(220)])
+            }.padding(24)
         }
         .sheet(isPresented: $appPicker) { JournalAppPhotoPicker(recent: recent, limit: 100) { images in add(images); appPicker = false } }
         .sheet(isPresented: $systemPicker) { JournalPicker { images in add(images); systemPicker = false } }
@@ -807,7 +808,7 @@ struct FreeJournalBoard: View {
             Button("取消", role: .cancel) {}
         }
         .sheet(isPresented: $history) {
-            NavigationStack {
+            NavigationView {
                 List {
                     Button("新建空白手帐") { save(); boardID = UUID(); boardName = "未命名手帐"; items = []; applyingHistory = !inkData.isEmpty; lastInk = Data(); inkData = Data(); inkCanvas.drawing = PKDrawing(); pan = .zero; zoom = 1; undo = []; redo = []; selected = nil; history = false }
                     Button("重命名当前手帐") { history = false; renameBoard = true }
@@ -841,7 +842,11 @@ struct FreeJournalBoard: View {
     private func object(_ item: FreeJournalItem) -> some View {
         ZStack {
             if let data = item.photo {
-                FreeJournalPreview(id: item.id, data: data, resolution: scale > 2 ? 3200 : scale < 0.6 ? 800 : 1600).scaleEffect(1 / max(0.5, item.crop ?? 1)).offset(x: (item.cropX ?? 0) * item.width * scale / 2 * (1 / max(0.5, item.crop ?? 1) - 1), y: (item.cropY ?? 0) * item.height * scale / 2 * (1 / max(0.5, item.crop ?? 1) - 1))
+                let factor = 1 / max(0.5, item.crop ?? 1)
+                let dx = (item.cropX ?? 0) * item.width * scale * (factor - 1) / 2
+                let dy = (item.cropY ?? 0) * item.height * scale * (factor - 1) / 2
+                FreeJournalPreview(id: item.id, data: data, resolution: scale > 2 ? 3200 : scale < 0.6 ? 800 : 1600)
+                    .scaleEffect(factor).offset(x: dx, y: dy)
             } else {
                 Text(item.text).font(.system(size: 22 * scale)).multilineTextAlignment(.center)
             }
@@ -850,32 +855,42 @@ struct FreeJournalBoard: View {
             .overlay { if selected == item.id || selection.contains(item.id) { Rectangle().stroke(Color.blue, lineWidth: 2).allowsHitTesting(false) } }
             .onTapGesture { if multiSelect { if selection.contains(item.id) { selection.remove(item.id) } else { selection.insert(item.id) }; selected = item.id } else { selected = item.id; selection = [] } }
             .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
-                guard !item.locked, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-                if dragStart == nil { dragStart = items; selected = item.id }
-                guard let initial = dragStart?.first(where: { $0.id == item.id }) else { return }
-                let x = initial.x + value.translation.width / scale
-                let y = initial.y + value.translation.height / scale
-                let gx = (x / 24).rounded() * 24, gy = (y / 24).rounded() * 24
-                let others = items.filter { $0.id != item.id && (initial.group == nil || $0.group != initial.group) }
-                let xs = others.flatMap { other in [other.x, other.x - other.width / 2 + initial.width / 2, other.x + other.width / 2 - initial.width / 2] }
-                let ys = others.flatMap { other in [other.y, other.y - other.height / 2 + initial.height / 2, other.y + other.height / 2 - initial.height / 2] }
-                let sx = xs.min(by: { abs($0 - x) < abs($1 - x) })
-                let sy = ys.min(by: { abs($0 - y) < abs($1 - y) })
-                guideX = sx.flatMap { abs($0 - x) * scale < 8 ? $0 : nil }
-                guideY = sy.flatMap { abs($0 - y) * scale < 8 ? $0 : nil }
-                items[index].x = guideX ?? (abs(x - gx) * scale < 6 ? gx : x)
-                items[index].y = guideY ?? (abs(y - gy) * scale < 6 ? gy : y)
-                if let group = initial.group, let originals = dragStart {
-                    let dx = items[index].x - initial.x, dy = items[index].y - initial.y
-                    for j in items.indices where items[j].id != item.id && items[j].group == group && !items[j].locked {
-                        if let old = originals.first(where: { $0.id == items[j].id }) { items[j].x = old.x + dx; items[j].y = old.y + dy }
-                    }
-                }
+                move(item, translation: value.translation)
             }.onEnded { _ in
                 finishObjectGesture()
             })
             .overlay { if selected == item.id && !item.locked && !drawingMode { resizeHandles(item) } }
             .rotationEffect(.degrees(item.angle))
+    }
+    private func move(_ item: FreeJournalItem, translation: CGSize) {
+        guard !item.locked, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        if let group = item.group, items.contains(where: { $0.group == group && $0.locked }) { return }
+        if dragStart == nil { dragStart = items; selected = item.id }
+        guard let initial = dragStart?.first(where: { $0.id == item.id }) else { return }
+        let x = initial.x + translation.width / scale
+        let y = initial.y + translation.height / scale
+        let gx = (x / 24).rounded() * 24, gy = (y / 24).rounded() * 24
+        let others = items.filter { $0.id != item.id && (initial.group == nil || $0.group != initial.group) }
+        let xs: [CGFloat] = others.flatMap { other -> [CGFloat] in
+            let half = (other.width - initial.width) / 2
+            return [other.x, other.x - half, other.x + half]
+        }
+        let ys: [CGFloat] = others.flatMap { other -> [CGFloat] in
+            let half = (other.height - initial.height) / 2
+            return [other.y, other.y - half, other.y + half]
+        }
+        let sx = xs.min(by: { abs($0 - x) < abs($1 - x) })
+        let sy = ys.min(by: { abs($0 - y) < abs($1 - y) })
+        guideX = sx.flatMap { abs($0 - x) * scale < 8 ? $0 : nil }
+        guideY = sy.flatMap { abs($0 - y) * scale < 8 ? $0 : nil }
+        items[index].x = guideX ?? (abs(x - gx) * scale < 6 ? gx : x)
+        items[index].y = guideY ?? (abs(y - gy) * scale < 6 ? gy : y)
+        if let group = initial.group, let originals = dragStart {
+            let dx = items[index].x - initial.x, dy = items[index].y - initial.y
+            for j in items.indices where items[j].id != item.id && items[j].group == group && !items[j].locked {
+                if let old = originals.first(where: { $0.id == items[j].id }) { items[j].x = old.x + dx; items[j].y = old.y + dy }
+            }
+        }
     }
     private func resizeHandles(_ item: FreeJournalItem) -> some View {
         ZStack {
@@ -900,7 +915,7 @@ struct FreeJournalBoard: View {
                         items[i].y = initial.y + cx * sin(a) + cy * cos(a)
                     }.onEnded { _ in finishObjectGesture() })
             }
-            Image(systemName: "arrow.trianglehead.clockwise.rotate.90")
+            Image(systemName: "rotate.right")
                 .font(.caption).foregroundStyle(.blue).frame(width: 36,height: 36)
                 .background(.regularMaterial, in: Circle())
                 .position(x: item.width * scale / 2, y: -26)

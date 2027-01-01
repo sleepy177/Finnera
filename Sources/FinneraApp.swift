@@ -2665,7 +2665,7 @@ struct CameraScreen: View {
                         Button { camera.setZoom(min(camera.maxZoom, camera.zoom * 1.25), animated: true) } label: { Image(systemName: "plus.magnifyingglass").frame(width: 44, height: 44) }.accessibilityLabel("放大").disabled(camera.zoom >= camera.maxZoom || changing)
                         Button { withAnimation(motion) { showPro = false; showPalette.toggle(); showColorFineTune = false } } label: { Image(systemName: "camera.filters").frame(width: 44, height: 44) }
                             .accessibilityLabel("摄影风格").disabled(camera.liveEnabled || !camera.dataVideo || changing)
-                    }.buttonStyle(.bordered).buttonBorderShape(.circle)
+                    }.buttonStyle(.bordered).buttonBorderShape(.capsule)
                     Text(String(format: "%.1f×", Double(camera.zoom))).font(.caption.monospacedDigit()).accessibilityLabel("当前变焦倍率")
                     modePicker
                     captureDock(vertical: false)
@@ -2838,7 +2838,7 @@ struct CameraScreen: View {
             .preferredColorScheme(.dark)
             .onAppear {
                 if showLevel { level.start() }
-                if !tutorialDone { showTutorial = true } else { camera.start() }
+                if !tutorialDone { showTutorial = true } else if !browsing && !dual && !dualChanging && scenePhase == .active { camera.start() }
             }
             .onDisappear { level.stop(); cancelCountdown(); camera.stop() }
             .onChange(of: scenePhase) { phase in
@@ -2978,7 +2978,7 @@ private struct FinneraTutorial: View {
                 ForEach(chapters.indices, id: \.self) { index in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 24) {
-                            Text(chapterTitles[index]).font(.system(.largeTitle, design: .default, weight: .bold))
+                            Text(chapterTitles[index]).font(.largeTitle.bold())
                             Text(chapterDetails[index]).font(.body).foregroundStyle(.white.opacity(0.78))
                             VStack(spacing: 20) {
                                 demo(chapters[index])
@@ -3065,7 +3065,7 @@ private struct FinneraTutorial: View {
             VStack {
                 ForEach(CameraBody.allCases, id: \.self) { item in
                     Button { sampleBody = item } label: {
-                        HStack { Text(item.rawValue).monospaced(); Text(item.title); Spacer(); if sampleBody == item { Image(systemName: "checkmark.circle.fill") } }
+                        HStack { Text(item.rawValue).font(.system(.body, design: .monospaced)); Text(item.title); Spacer(); if sampleBody == item { Image(systemName: "checkmark.circle.fill") } }
                             .frame(minHeight: 44)
                     }.buttonStyle(.plain)
                 }
