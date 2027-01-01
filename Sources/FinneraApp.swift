@@ -16,7 +16,7 @@ import CoreMotion
     var body: some Scene { WindowGroup { CameraScreen() } }
 }
 
-enum Look: String, CaseIterable {
+enum Look: String, CaseIterable, Codable {
     case natural = "原色", ccd = "CCD", film = "胶片", cool = "冷白", warm = "暖调", mono = "黑白", soft = "柔光", cinema = "电影", negative = "彩负", portrait = "自然人像", vintage = "褪色", street = "街拍"
     case stock1 = "琥珀100", stock2 = "暖金200", stock3 = "柔彩400", stock4 = "鲜彩100", stock5 = "日光200", stock6 = "暮色400", stock7 = "青影800", stock8 = "银盐100", stock9 = "银盐400", stock10 = "反转50", stock11 = "千禧蓝", stock12 = "千禧粉", stock13 = "闪光白", stock14 = "冷青数码", stock15 = "暖黄数码", stock16 = "低感数码", stock17 = "高感数码", stock18 = "旧日数码", stock19 = "奶油肤色", stock20 = "清透肤色", stock21 = "暖阳人像", stock22 = "冷调人像", stock23 = "柔雾人像", stock24 = "自然肤色", stock25 = "钨光500", stock26 = "蓝橙电影", stock27 = "低调电影", stock28 = "日光电影", stock29 = "夜幕电影", stock30 = "银幕黑白", stock31 = "复古银幕", stock32 = "暮光电影", stock33 = "森林", stock34 = "海岸", stock35 = "雪原", stock36 = "沙漠", stock37 = "晨光", stock38 = "晚霞"
     var stockBase: Look? {
@@ -44,14 +44,6 @@ enum Look: String, CaseIterable {
         }
     }
     static let context = CIContext()
-    func render(_ data: Data, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) -> Data? {
-        if ratio == nil && (strength <= 0 || (self == .natural && tone == 0 && chroma == 0)) { return data }
-        guard let raw = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
-        let framed = ratio.map { raw.cropped(to: Framing.crop(raw.extent, ratio: $0)) } ?? raw
-        let image = process(framed, strength: strength, tone: tone, chroma: chroma)
-        return Self.context.jpegRepresentation(of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
-            options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.97])
-    }
     func process(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool = false) -> CIImage {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return raw }
         if let base = stockBase {
@@ -438,7 +430,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func acceptDualPhoto(_ data: Data) {
         guard !unsaved else { message = "请先处理上一张照片"; return }
         shotDate = Date(); shotLocation = captureLocation.current
-        photo = data; original = data; unsaved = true
+        recipe = Recipe(); photo = data; original = data; unsaved = true
         do { try persistDraft(data, original: data) } catch { message = error.localizedDescription }
     }
     func acceptDualMovie(_ url: URL) {
@@ -458,6 +450,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private let videoOutput = AVCaptureVideoDataOutput()
     private let previewQueue = DispatchQueue(label: "finnera.live-filter", qos: .userInitiated)
     private let previewContext = CIContext(options: [.cacheIntermediates: false])
+    @Published var portrait = PortraitSettings()
+    private let portraitRenderer = PortraitRenderer()
+    private var previewPortrait = PortraitSettings()
+    private var revision = 0
+    private var activeRevision = 0
     private var previewLook: Look = .natural
     private var previewStrength = 1.0, previewTone = 0.0, previewChroma = 0.0
     private var lastPreviewTime = 0.0
@@ -482,8 +479,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return bins.map { $0 / peak }
     }
     func updateLiveLook(_ look: Look, strength: Double, tone: Double, chroma: Double) {
-        if strength <= 0 || (look == .natural && tone == 0 && chroma == 0) { filteredFrame = nil }
-        previewQueue.async { self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
+        let settings = liveEnabled ? PortraitSettings() : portrait
+        revision += 1
+        let next = revision
+        if !settings.enabled && (strength <= 0 || (look == .natural && tone == 0 && chroma == 0)) { filteredFrame = nil }
+        previewQueue.async { self.activeRevision = next; self.previewPortrait = settings; self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === micOutput {
@@ -494,7 +494,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let raw = CIImage(cvPixelBuffer: buffer)
         var recorded: CIImage?
         if let recorder, !recorder.paused {
-            let image = previewLook.process(raw, strength: previewStrength, tone: previewTone, chroma: previewChroma)
+            let image = previewLook.process(portraitRenderer.render(raw, settings: previewPortrait, live: true), strength: previewStrength, tone: previewTone, chroma: previewChroma)
             recorded = image
             do {
                 let previous = Int(recorder.elapsed)
@@ -507,17 +507,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
         guard now - lastPreviewTime >= 1.0 / (hot ? 12 : 30.5) else { return }
         lastPreviewTime = now
-        let needsFilter = previewStrength > 0 && (previewLook != .natural || previewTone != 0 || previewChroma != 0)
+        let needsFilter = previewPortrait.enabled || previewStrength > 0 && (previewLook != .natural || previewTone != 0 || previewChroma != 0)
         guard needsFilter || histogramEnabled else { return }
         guard previewDelivery.wait(timeout: .now()) == .success else { return }
         let scale = min(1, (hot ? 640 : 1080) / max(raw.extent.width, raw.extent.height))
         let small = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let image = recorded?.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) ?? previewLook.process(small, strength: previewStrength, tone: previewTone, chroma: previewChroma, preview: true)
+        let image = recorded?.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) ?? previewLook.process(portraitRenderer.render(small, settings: previewPortrait, live: true), strength: previewStrength, tone: previewTone, chroma: previewChroma, preview: true)
         let frame = needsFilter ? previewContext.createCGImage(image, from: image.extent) : nil
         var bins: [CGFloat]?
         if histogramEnabled && now - lastHistogramTime >= 0.2 { lastHistogramTime = now; bins = calculateHistogram(image) }
         let values = bins
-        DispatchQueue.main.async { if let frame = frame { self.filteredFrame = frame }; if let values = values { self.histogram = values }; self.previewDelivery.signal() }
+        let token = activeRevision
+        DispatchQueue.main.async { if self.revision == token, let frame = frame { self.filteredFrame = frame }; if let values = values { self.histogram = values }; self.previewDelivery.signal() }
     }
     private func configurePreviewConnection() {
         guard let c = videoOutput.connection(with: .video) else { return }
@@ -525,11 +526,25 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = input?.device.position == .front }
     }
     private var input: AVCaptureDeviceInput?
-    private var look: Look = .natural
-    private var strength: Double = 1
-    private var tone: Double = 0
-    private var chroma: Double = 0
-    private var captureRatio: CGFloat?
+    private var captureRecipe = Recipe()
+    private(set) var recipe = Recipe()
+    var canEdit: Bool { original != nil && !pairedDraft && !busy && !recording }
+    func develop(_ settings: Recipe) {
+        guard canEdit, let original else { return }
+        busy = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let output = settings.render(original)
+            DispatchQueue.main.async {
+                defer { self.busy = false }
+                guard let output else { self.message = "处理失败，已保留原片"; return }
+                self.recipe = settings
+                self.photo = output
+                self.unsaved = true
+                do { try self.persistDraft(output, original: original) }
+                catch { self.message = error.localizedDescription }
+            }
+        }
+    }
     private static var movieDraftURL: URL { draftURL.deletingLastPathComponent().appendingPathComponent("FinneraMovie.mov") }
     private static var draftURL: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("FinneraDraft.plist") }
     override init() {
@@ -539,11 +554,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if let data = try? Data(contentsOf: Self.draftURL), let draft = try? PropertyListDecoder().decode([String: Data].self, from: data), let image = draft["photo"] {
             if let d = draft["date"], let dates = try? PropertyListDecoder().decode([Date].self,from:d), let date = dates.first { shotDate = date }
             if let d = draft["location"], let c = try? PropertyListDecoder().decode([Double].self,from:d), c.count == 2 { shotLocation = CLLocation(latitude:c[0],longitude:c[1]) }
+            if let data = draft["recipe"], let settings = try? PropertyListDecoder().decode(Recipe.self, from: data) { recipe = settings }
             photo = image; original = draft["original"]; unsaved = true; pairedDraft = draft["live"] != nil && FileManager.default.fileExists(atPath: Self.liveURL.path)
         }
     }
     private func persistDraft(_ image: Data, original: Data?) throws {
         var draft = ["photo": image]
+        draft["recipe"] = try PropertyListEncoder().encode(recipe)
         draft["date"] = try? PropertyListEncoder().encode([shotDate])
         if let l = shotLocation { draft["location"] = try? PropertyListEncoder().encode([l.coordinate.latitude,l.coordinate.longitude]) }
         if pairedDraft { draft["live"] = Data([1]) }
@@ -764,13 +781,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         busy = true; message = ""
         let useFlash = flash
         let useLive = liveEnabled
+        let settingsSnapshot = Recipe(look: look, strength: strength, tone: tone, chroma: chroma, ratio: ratio, portrait: portrait)
         if useLive && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             busy = false
             AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async { self.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: ratio) } }; return
         }
         queue.async {
             guard self.wantsRunning, self.session.isRunning, self.output.connection(with: .video)?.isActive == true else { DispatchQueue.main.async { self.busy = false; self.message = "相机尚未准备就绪" }; return }
-            self.look = look; self.strength = strength; self.tone = tone; self.chroma = chroma; self.captureRatio = ratio
+            self.captureRecipe = settingsSnapshot
             if #available(iOS 17.0, *), let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
             if let c = self.output.connection(with: .video) {
                 if #unavailable(iOS 17.0), c.isVideoOrientationSupported { c.videoOrientation = self.legacyOrientation }
@@ -792,11 +810,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let original = photo.fileDataRepresentation()
         if liveCapture { liveStill = error == nil ? original : nil; return }
-        let data = original.flatMap { look.render($0, strength: strength, tone: tone, chroma: chroma, ratio: captureRatio) }
+        let snapshot = captureRecipe
+        let data = original.flatMap(snapshot.render)
         DispatchQueue.main.async {
             self.busy = false
             if let result = data ?? original {
                 if data == nil || error != nil { self.message = "处理失败，已保留原片" }
+                self.recipe = snapshot
                 self.photo = result; self.original = original; self.unsaved = true
                 do { try self.persistDraft(result, original: original) } catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)" }
             }
@@ -817,6 +837,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 try FileManager.default.createDirectory(at: Self.liveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if FileManager.default.fileExists(atPath: Self.liveURL.path) { try FileManager.default.removeItem(at: Self.liveURL) }
                 try FileManager.default.moveItem(at: movie, to: Self.liveURL)
+                self.recipe = Recipe()
                 self.pairedDraft = true
                 try self.persistDraft(still, original: still)
                 self.photo = still; self.original = still; self.unsaved = true; self.message = "实况照片已拍摄"
@@ -1276,6 +1297,7 @@ struct CameraScreen: View {
     @State private var showPro = false
     @State private var dual = false
     @State private var dualChanging = false
+    @State private var editing = false
     @State private var showPhoto = false
     @State private var videoMode = false
     @State private var recordingStarted: Date?
@@ -1383,6 +1405,9 @@ struct CameraScreen: View {
             VStack {
                 HStack {
                     Button("关闭") { showPhoto = false }
+                    if camera.canEdit {
+                        Button("编辑") { editing = true }
+                    }
                     Spacer()
                     Button(showOriginal ? "查看成片" : "查看原图") { withAnimation(motion) { showOriginal.toggle() } }
                 }.padding()
@@ -1414,6 +1439,13 @@ struct CameraScreen: View {
                     Button("影像手账") { showJournal = true }.disabled(camera.photo == nil || camera.busy)
                     Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
                 }.padding()
+            }.sheet(isPresented: $editing) {
+                if let data = camera.original {
+                    DevelopView(original: data, recipe: camera.recipe) { settings in
+                        showOriginal = false
+                        camera.develop(settings)
+                    }
+                }
             }.confirmationDialog("放弃这张照片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
                 Button("删除照片", role: .destructive) { guard !camera.busy else { return }; camera.discard(); showPhoto = false }
                 Button("取消", role: .cancel) {}
@@ -1691,6 +1723,8 @@ struct CameraScreen: View {
     }
     private var colorMonitoredCamera: some View {
         monitoredCamera
+            .onChange(of: camera.portrait) { _ in refreshLiveLook() }
+            .onChange(of: camera.liveEnabled) { _ in refreshLiveLook() }
             .onChange(of: look) { _ in refreshLiveLook() }
             .onChange(of: strength) { _ in refreshLiveLook() }
             .onChange(of: tone) { _ in refreshLiveLook() }
@@ -1825,7 +1859,7 @@ private struct FinneraTutorial: View {
                             Text(details[index]).font(.body).multilineTextAlignment(.center).foregroundColor(.secondary)
                             demo(index)
                         }.frame(maxWidth:440).padding(16).frame(maxWidth:.infinity)
-                    }.tag(index)
+                    }.modifier(SoftCameraEdges()).tag(index)
                 }
             }.tabViewStyle(.page(indexDisplayMode:.never))
             HStack {
@@ -1953,6 +1987,15 @@ private struct FinneraProPanel: View {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack { Text("专业参数").font(.headline); Spacer(); Button { close() } label: { Image(systemName: "xmark").frame(width: 44, height: 44) } }
                             
+                    if !camera.liveEnabled && camera.dataVideo {
+                        Section(header: Text("人像 · Vision 软件处理")) {
+                            Text("自然美肤")
+                            Slider(value: $camera.portrait.skin, in: 0...1).accessibilityLabel("自然美肤")
+                            Text("背景虚化")
+                            Slider(value: $camera.portrait.blur, in: 0...1).accessibilityLabel("背景虚化")
+                            Button("关闭人像处理") { camera.portrait = PortraitSettings() }
+                        }
+                    }
                     Section(header: Text("曝光")) {
                         if camera.maxBias > camera.minBias && !camera.manualExposure {
                             Text(String(format: "EV %+.1f", camera.exposureBias))
