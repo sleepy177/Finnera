@@ -1248,6 +1248,260 @@ struct CameraScreen: View {
                 
         }.padding(12).modifier(PaletteSurface())
     }
+    private var bodyPicker: some View {
+            ScrollView {
+                VStack(spacing: 12) {
+                    Text("相机收藏").font(.title2.bold()).padding()
+                    Toggle("构图网格", isOn: $grid)
+                    Toggle("水平仪", isOn: $showLevel)
+                    Toggle("实时亮度直方图", isOn: $showHistogram)
+                    Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
+                    ForEach(CameraBody.allCases, id: \.self) { item in
+                        Button {
+                            withAnimation(motion) { bodyStyle = item; look = item.look }
+                            showBodies = false
+                        } label: {
+                            HStack(spacing: 16) {
+                                Image(systemName: "camera.fill").font(.system(size: 32)).foregroundColor(item.accent).frame(width: 64, height: 64).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                                VStack(alignment: .leading) { Text(item.rawValue).font(.headline.monospaced()); Text(item.title).font(.subheadline) }
+                                Spacer()
+                                if bodyStyle == item { Image(systemName: "checkmark.circle.fill") }
+                            }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(16).frame(maxWidth: 560)
+            }.modifier(SoftCameraEdges())
+    }
+
+    private var photoSheet: some View {
+            VStack {
+                HStack {
+                    Button("关闭") { showPhoto = false }
+                    Spacer()
+                    Button(showOriginal ? "查看成片" : "查看原图") { withAnimation(motion) { showOriginal.toggle() } }
+                }.padding()
+                if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
+                    Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: .infinity)
+                }
+                if showPhotoInfo {
+                    VStack(alignment:.leading,spacing:8) {
+                        Text(camera.shotDate.formatted(date:.long,time:.shortened)).font(.headline)
+                        Text(camera.shotModel)
+                        if let exif = camera.shotProperties[kCGImagePropertyExifDictionary as String] as? [String:Any] {
+                            Text([exif[kCGImagePropertyExifLensModel as String].map{String(describing:$0)},exif[kCGImagePropertyExifFNumber as String].map{"ƒ/"+String(describing:$0)},exif[kCGImagePropertyExifExposureTime as String].map{String(describing:$0)+" s"},exif[kCGImagePropertyExifISOSpeedRatings as String].map{"ISO "+String(describing:$0)}].compactMap{$0}.joined(separator:" · ")).font(.caption)
+                        }
+                        if let data = camera.photo, let source = CGImageSourceCreateWithData(data as CFData,nil), let props = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] {
+                            Text("\(props[kCGImagePropertyPixelWidth as String] ?? "—") × \(props[kCGImagePropertyPixelHeight as String] ?? "—") · \(ByteCountFormatter.string(fromByteCount:Int64(data.count),countStyle:.file))").font(.caption)
+                        }
+                        if let exif = camera.shotProperties[kCGImagePropertyExifDictionary as String] as? [String:Any], let focal = exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] { Text("等效焦距 \(String(describing:focal)) mm").font(.caption) }
+                        if let l = camera.shotLocation {
+                            PhotoLocationCard(location:l)
+                            if camera.unsaved { Button("移除拍摄位置",role:.destructive) { camera.removeShotLocation() } }
+                        }
+                        else { Text("无拍摄位置").foregroundColor(.secondary) }
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding()
+                }
+                HStack {
+                    Button("删除", role: .destructive) { confirmDiscard = true }.disabled(camera.busy)
+                    Spacer()
+                    Button { showPhotoInfo.toggle() } label: { Image(systemName:"info.circle") }
+                    Button("影像手账") { showJournal = true }.disabled(camera.photo == nil || camera.busy)
+                    Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
+                }.padding()
+            }.confirmationDialog("放弃这张照片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+                Button("删除照片", role: .destructive) { guard !camera.busy else { return }; camera.discard(); showPhoto = false }
+                Button("取消", role: .cancel) {}
+            }.sheet(isPresented: $showJournal) {
+                if let data = camera.photo, let image = UIImage(data: data) {
+                    JournalEditor(photo: image, captureDate: camera.shotDate, captureLocation: camera.shotLocation)
+                }
+            }
+    }
+
+    private var modePicker: some View {
+                    HStack(spacing: 24) {
+                        ForEach([false, true], id: \.self) { video in
+                            Button {
+                                guard videoMode != video else { return }
+                                cancelCountdown(); videoMode = video
+                                if video { camera.liveEnabled = false; look = .natural; tone = 0; chroma = 0; showPalette = false }
+                                if !dual { camera.setVideoMode(video, quality: camera.videoQuality) }
+                            } label: {
+                                Text(video ? "录像" : "照片").font(.subheadline.weight(videoMode == video ? .semibold : .regular)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 44, minHeight: 44)
+                            }.buttonStyle(.plain).accessibilityAddTraits(videoMode == video ? .isSelected : [])
+                        }
+                    }.disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
+    }
+
+    private var lookPalette: some View {
+                VStack(spacing: 6) {
+                    HStack {
+                        Text(look.rawValue).font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button { withAnimation(motion) { showColorFineTune.toggle() } } label: { Image(systemName:"slider.horizontal.3").frame(minWidth:44,minHeight:44) }.accessibilityLabel("精细调色")
+                        Button { withAnimation(motion) { showPalette = false; showColorFineTune = false } } label: { Image(systemName:"xmark").frame(minWidth:44,minHeight:44) }.accessibilityLabel("收起摄影风格")
+                    }.padding(.horizontal,8)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(["全部", "收藏", "胶片", "数码", "人像", "电影", "风景"], id: \.self) { category in
+                                Button { withAnimation(motion) { lookCategory = category } } label: {
+                                    Text(category).font(.caption.weight(lookCategory == category ? .semibold : .regular))
+                                        .padding(.horizontal, 10).frame(minHeight: 44)
+                                        .background(lookCategory == category ? Color.white.opacity(0.18) : Color.clear, in: Capsule())
+                                }.buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            if visibleLooks.isEmpty { Text("长按风格即可收藏").font(.caption).padding(12) }
+                            ForEach(visibleLooks, id: \.self) { item in
+                                Button { withAnimation(motion) { look = item } } label: {
+                                    HStack(spacing: 5) {
+                                        Text(item.rawValue).font(.subheadline.weight(look == item ? .bold : .regular))
+                                        if favoriteSet.contains(item.rawValue) { Image(systemName: "star.fill").font(.caption2) }
+                                    }.frame(minHeight: 44)
+                                }.modifier(CameraButton())
+                                .contextMenu {
+                                    Button { toggleFavorite(item) } label: {
+                                        Label(favoriteSet.contains(item.rawValue) ? "取消收藏" : "收藏风格", systemImage: "star")
+                                    }
+                                }
+                            }
+                        }.padding(4)
+                    }
+                }.padding(8).modifier(PaletteSurface())
+                    .transition(.scale(scale:0.96,anchor:.bottom).combined(with:.opacity))
+    }
+
+    private var zoomStops: some View {
+                HStack(spacing: 8) {
+                    ForEach(camera.stops, id: \.self) { mark in
+                        Button { camera.setZoom(mark, animated: true) } label: {
+                            Text(String(format: "%g×", Double(mark))).font(.caption.monospacedDigit()).frame(minWidth: 44, minHeight: 44)
+                        }.buttonStyle(.plain)
+                        .foregroundColor(abs(log(camera.zoom / mark)) < 0.06 ? .yellow : .white)
+                    }
+                    Button { withAnimation(motion) { showPro = false; showPalette = false; showDial.toggle() } } label: {
+                        Image(systemName: "dial.min").frame(width: 44, height: 44)
+                    }.buttonStyle(.plain).accessibilityLabel("变焦刻度盘")
+                }.padding(4).modifier(FloatingSurface())
+    }
+
+    private var zoomDial: some View {
+                    ZStack {
+                        Path { p in
+                            for i in 0...40 {
+                                let a = Double(i) / 40 * Double.pi * 0.8 + Double.pi * 1.1
+                                let center = CGPoint(x: 140, y: 144)
+                                let inner = CGFloat(i % 5 == 0 ? 118 : 125)
+                                p.move(to: CGPoint(x: center.x + cos(a) * inner, y: center.y + sin(a) * inner))
+                                p.addLine(to: CGPoint(x: center.x + cos(a) * 132, y: center.y + sin(a) * 132))
+                            }
+                        }.stroke(.white.opacity(0.75), lineWidth: 1)
+                        VStack {
+                            Text(String(format: "%.1f×", Double(camera.zoom))).font(.title2.monospacedDigit())
+                            Text("左右滑动变焦").font(.caption)
+                        }
+                    }.frame(maxWidth: 280).frame(height: sideControls ? 64 : 100)
+                    .transition(.asymmetric(insertion: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity), removal: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity)))
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                        if dragStart == nil { dragStart = camera.zoom }
+                        camera.setZoom((dragStart ?? 1) * exp(-v.translation.width / 150), animated: false)
+                    }.onEnded { _ in dragStart = nil })
+                    .accessibilityAdjustableAction { direction in
+                        camera.setZoom(camera.zoom * (direction == .increment ? 1.1 : 1 / 1.1), animated: true)
+                    }
+    }
+
+    private var topControls: some View {
+                ScrollView(.horizontal, showsIndicators: false) { HStack {
+                    Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
+                    Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
+                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(look.rawValue).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dual || dualChanging || videoMode || camera.liveEnabled)
+                    Menu {
+                        if !videoMode {
+                            Menu("定时拍摄") { ForEach([0, 3, 10], id: \.self) { seconds in Button { timerSeconds = seconds } label: { if timerSeconds == seconds { Label(seconds == 0 ? "关闭" : "\(seconds) 秒", systemImage: "checkmark") } else { Text(seconds == 0 ? "关闭" : "\(seconds) 秒") } } } }.disabled(countdown > 0)
+                            Menu("拍摄比例") {
+                                Button("相机默认") { selectedRatio = nil }
+                                Button("1:1") { selectedRatio = 1 }
+                                Button("4:3") { selectedRatio = 3.0 / 4.0 }
+                                Button("3:2") { selectedRatio = 2.0 / 3.0 }
+                                Button("16:9") { selectedRatio = 9.0 / 16.0 }
+                                Button("XPan · 65:24") { selectedRatio = 24.0 / 65.0 }
+                            }
+                        } else {
+                            Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
+                        }
+                        Toggle("记录拍摄位置", isOn: $locationEnabled).onChange(of:locationEnabled) { camera.captureLocation.enable($0) }
+                    Toggle("构图网格", isOn: $grid)
+                        Toggle("水平仪", isOn: $showLevel)
+                        Toggle("亮度直方图", isOn: $showHistogram)
+                    } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
+                    if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
+                    if camera.liveAvailable && !dual && !videoMode {
+                        Button { camera.liveEnabled.toggle(); if camera.liveEnabled { showPalette = false; look = .natural; tone = 0; chroma = 0; selectedRatio = nil } } label: { Image(systemName: camera.liveEnabled ? "livephoto" : "livephoto.slash").foregroundColor(camera.liveEnabled ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("实况照片").disabled(camera.busy || camera.switching)
+                    }
+                    if camera.flashAvailable {
+                        Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
+                    }
+                    Spacer()
+                    if AVCaptureMultiCamSession.isMultiCamSupported {
+                        Button {
+                            guard !dualChanging, !camera.busy, !camera.recording, !dualCapture.recording, !dualCapture.busy else { return }
+                            dualChanging = true
+                            if dual { withAnimation(motion) { dual = false }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }
+                            else { camera.liveEnabled = false; cancelCountdown(); withAnimation(motion) { showPro = false; showPalette = false; showDial = false }; camera.stop { guard scenePhase == .active, dualChanging else { return }; withAnimation(motion) { dual = true }; dualChanging = false } }
+                        } label: { Image(systemName: dual ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle").foregroundColor(dual ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel(dual ? "关闭双摄预览" : "开启双摄预览").disabled(dualChanging)
+                    }
+                    if camera.photo != nil {
+                        Button { camera.save() } label: { Image(systemName: "square.and.arrow.down") }
+                            .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy || !camera.unsaved)
+                    }
+                }.padding(8) }
+    }
+
+    private var controlOverlay: some View {
+            GeometryReader { geometry in
+                let region = cameraControlRegion(geometry)
+                ZStack {
+            VStack {
+                topControls
+                if showHistogram && !dual {
+                    HStack(spacing: 1) {
+                        ForEach(Array(camera.histogram.enumerated()), id: \.offset) { item in
+                            Rectangle().fill(.white.opacity(0.85)).frame(width: 3, height: max(1, item.element * 44))
+                        }
+                    }.frame(height: 48, alignment: .bottom).padding(8).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12)).frame(maxWidth: .infinity, alignment: .leading).accessibilityLabel("实时亮度直方图")
+                }
+                Spacer()
+                if !camera.message.isEmpty { Text(camera.message).padding(10).background(.regularMaterial, in: Capsule()) }
+                if showDial {
+                zoomDial
+                }
+                zoomStops
+                if showPro {
+                    FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
+                        .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
+                }
+                if showPalette && showColorFineTune {
+                    FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: sideControls)
+                        .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
+                }
+                if showPalette && !videoMode && !dual && !camera.liveEnabled {
+                lookPalette
+                }
+                if camera.movieAvailable || dual {
+                modePicker
+                }
+                if !sideControls { captureDock(vertical: false) }
+            }.padding(.horizontal, 12).padding(.bottom, 12).padding(.trailing, sideControls ? 100 : 0)
+            if sideControls { HStack { Spacer(); captureDock(vertical: true).frame(width: 88).padding(8) }.transition(.opacity) }
+                }.frame(width: region.width, height: region.height)
+                 .position(x: region.midX, y: region.midY)
+            }
+    }
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -1305,234 +1559,11 @@ struct CameraScreen: View {
                     }.stroke(.white.opacity(0.35), lineWidth: 0.5)
                 }.allowsHitTesting(false).transition(.opacity)
             }
-            GeometryReader { geometry in
-                let region = cameraControlRegion(geometry)
-                ZStack {
-            VStack {
-                ScrollView(.horizontal, showsIndicators: false) { HStack {
-                    Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
-                    Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
-                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(look.rawValue).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dual || dualChanging || videoMode || camera.liveEnabled)
-                    Menu {
-                        if !videoMode {
-                            Menu("定时拍摄") { ForEach([0, 3, 10], id: \.self) { seconds in Button { timerSeconds = seconds } label: { if timerSeconds == seconds { Label(seconds == 0 ? "关闭" : "\(seconds) 秒", systemImage: "checkmark") } else { Text(seconds == 0 ? "关闭" : "\(seconds) 秒") } } } }.disabled(countdown > 0)
-                            Menu("拍摄比例") {
-                                Button("相机默认") { selectedRatio = nil }
-                                Button("1:1") { selectedRatio = 1 }
-                                Button("4:3") { selectedRatio = 3.0 / 4.0 }
-                                Button("3:2") { selectedRatio = 2.0 / 3.0 }
-                                Button("16:9") { selectedRatio = 9.0 / 16.0 }
-                                Button("XPan · 65:24") { selectedRatio = 24.0 / 65.0 }
-                            }
-                        } else {
-                            Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
-                        }
-                        Toggle("记录拍摄位置", isOn: $locationEnabled).onChange(of:locationEnabled) { camera.captureLocation.enable($0) }
-                    Toggle("构图网格", isOn: $grid)
-                        Toggle("水平仪", isOn: $showLevel)
-                        Toggle("亮度直方图", isOn: $showHistogram)
-                    } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
-                    if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
-                    if camera.liveAvailable && !dual && !videoMode {
-                        Button { camera.liveEnabled.toggle(); if camera.liveEnabled { showPalette = false; look = .natural; tone = 0; chroma = 0; selectedRatio = nil } } label: { Image(systemName: camera.liveEnabled ? "livephoto" : "livephoto.slash").foregroundColor(camera.liveEnabled ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("实况照片").disabled(camera.busy || camera.switching)
-                    }
-                    if camera.flashAvailable {
-                        Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
-                    }
-                    Spacer()
-                    if AVCaptureMultiCamSession.isMultiCamSupported {
-                        Button {
-                            guard !dualChanging, !camera.busy, !camera.recording, !dualCapture.recording, !dualCapture.busy else { return }
-                            dualChanging = true
-                            if dual { withAnimation(motion) { dual = false }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }
-                            else { camera.liveEnabled = false; cancelCountdown(); withAnimation(motion) { showPro = false; showPalette = false; showDial = false }; camera.stop { guard scenePhase == .active, dualChanging else { return }; withAnimation(motion) { dual = true }; dualChanging = false } }
-                        } label: { Image(systemName: dual ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle").foregroundColor(dual ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel(dual ? "关闭双摄预览" : "开启双摄预览").disabled(dualChanging)
-                    }
-                    if camera.photo != nil {
-                        Button { camera.save() } label: { Image(systemName: "square.and.arrow.down") }
-                            .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy || !camera.unsaved)
-                    }
-                }.padding(8) }
-                if showHistogram && !dual {
-                    HStack(spacing: 1) {
-                        ForEach(Array(camera.histogram.enumerated()), id: \.offset) { item in
-                            Rectangle().fill(.white.opacity(0.85)).frame(width: 3, height: max(1, item.element * 44))
-                        }
-                    }.frame(height: 48, alignment: .bottom).padding(8).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12)).frame(maxWidth: .infinity, alignment: .leading).accessibilityLabel("实时亮度直方图")
-                }
-                Spacer()
-                if !camera.message.isEmpty { Text(camera.message).padding(10).background(.regularMaterial, in: Capsule()) }
-                if showDial {
-                    ZStack {
-                        Path { p in
-                            for i in 0...40 {
-                                let a = Double(i) / 40 * Double.pi * 0.8 + Double.pi * 1.1
-                                let center = CGPoint(x: 140, y: 144)
-                                let inner = CGFloat(i % 5 == 0 ? 118 : 125)
-                                p.move(to: CGPoint(x: center.x + cos(a) * inner, y: center.y + sin(a) * inner))
-                                p.addLine(to: CGPoint(x: center.x + cos(a) * 132, y: center.y + sin(a) * 132))
-                            }
-                        }.stroke(.white.opacity(0.75), lineWidth: 1)
-                        VStack {
-                            Text(String(format: "%.1f×", Double(camera.zoom))).font(.title2.monospacedDigit())
-                            Text("左右滑动变焦").font(.caption)
-                        }
-                    }.frame(maxWidth: 280).frame(height: sideControls ? 64 : 100)
-                    .transition(.asymmetric(insertion: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity), removal: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity)))
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                        if dragStart == nil { dragStart = camera.zoom }
-                        camera.setZoom((dragStart ?? 1) * exp(-v.translation.width / 150), animated: false)
-                    }.onEnded { _ in dragStart = nil })
-                    .accessibilityAdjustableAction { direction in
-                        camera.setZoom(camera.zoom * (direction == .increment ? 1.1 : 1 / 1.1), animated: true)
-                    }
-                }
-                HStack(spacing: 8) {
-                    ForEach(camera.stops, id: \.self) { mark in
-                        Button { camera.setZoom(mark, animated: true) } label: {
-                            Text(String(format: "%g×", Double(mark))).font(.caption.monospacedDigit()).frame(minWidth: 44, minHeight: 44)
-                        }.buttonStyle(.plain)
-                        .foregroundColor(abs(log(camera.zoom / mark)) < 0.06 ? .yellow : .white)
-                    }
-                    Button { withAnimation(motion) { showPro = false; showPalette = false; showDial.toggle() } } label: {
-                        Image(systemName: "dial.min").frame(width: 44, height: 44)
-                    }.buttonStyle(.plain).accessibilityLabel("变焦刻度盘")
-                }.padding(4).modifier(FloatingSurface())
-                if showPro {
-                    FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
-                        .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
-                }
-                if showPalette && showColorFineTune {
-                    FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: sideControls)
-                        .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
-                }
-                if showPalette && !videoMode && !dual && !camera.liveEnabled {
-                VStack(spacing: 6) {
-                    HStack {
-                        Text(look.rawValue).font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Button { withAnimation(motion) { showColorFineTune.toggle() } } label: { Image(systemName:"slider.horizontal.3").frame(minWidth:44,minHeight:44) }.accessibilityLabel("精细调色")
-                        Button { withAnimation(motion) { showPalette = false; showColorFineTune = false } } label: { Image(systemName:"xmark").frame(minWidth:44,minHeight:44) }.accessibilityLabel("收起摄影风格")
-                    }.padding(.horizontal,8)
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(["全部", "收藏", "胶片", "数码", "人像", "电影", "风景"], id: \.self) { category in
-                                Button { withAnimation(motion) { lookCategory = category } } label: {
-                                    Text(category).font(.caption.weight(lookCategory == category ? .semibold : .regular))
-                                        .padding(.horizontal, 10).frame(minHeight: 44)
-                                        .background(lookCategory == category ? Color.white.opacity(0.18) : Color.clear, in: Capsule())
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            if visibleLooks.isEmpty { Text("长按风格即可收藏").font(.caption).padding(12) }
-                            ForEach(visibleLooks, id: \.self) { item in
-                                Button { withAnimation(motion) { look = item } } label: {
-                                    HStack(spacing: 5) {
-                                        Text(item.rawValue).font(.subheadline.weight(look == item ? .bold : .regular))
-                                        if favoriteSet.contains(item.rawValue) { Image(systemName: "star.fill").font(.caption2) }
-                                    }.frame(minHeight: 44)
-                                }.modifier(CameraButton())
-                                .contextMenu {
-                                    Button { toggleFavorite(item) } label: {
-                                        Label(favoriteSet.contains(item.rawValue) ? "取消收藏" : "收藏风格", systemImage: "star")
-                                    }
-                                }
-                            }
-                        }.padding(4)
-                    }
-                }.padding(8).modifier(PaletteSurface())
-                    .transition(.scale(scale:0.96,anchor:.bottom).combined(with:.opacity))
-                }
-                if camera.movieAvailable || dual {
-                    HStack(spacing: 24) {
-                        ForEach([false, true], id: \.self) { video in
-                            Button {
-                                guard videoMode != video else { return }
-                                cancelCountdown(); videoMode = video
-                                if video { camera.liveEnabled = false; look = .natural; tone = 0; chroma = 0; showPalette = false }
-                                if !dual { camera.setVideoMode(video, quality: camera.videoQuality) }
-                            } label: {
-                                Text(video ? "录像" : "照片").font(.subheadline.weight(videoMode == video ? .semibold : .regular)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 44, minHeight: 44)
-                            }.buttonStyle(.plain).accessibilityAddTraits(videoMode == video ? .isSelected : [])
-                        }
-                    }.disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
-                }
-                if !sideControls { captureDock(vertical: false) }
-            }.padding(.horizontal, 12).padding(.bottom, 12).padding(.trailing, sideControls ? 100 : 0)
-            if sideControls { HStack { Spacer(); captureDock(vertical: true).frame(width: 88).padding(8) }.transition(.opacity) }
-                }.frame(width: region.width, height: region.height)
-                 .position(x: region.midX, y: region.midY)
-            }
+            controlOverlay
         }.sheet(isPresented: $showPhoto) {
-            VStack {
-                HStack {
-                    Button("关闭") { showPhoto = false }
-                    Spacer()
-                    Button(showOriginal ? "查看成片" : "查看原图") { withAnimation(motion) { showOriginal.toggle() } }
-                }.padding()
-                if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
-                    Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: .infinity)
-                }
-                if showPhotoInfo {
-                    VStack(alignment:.leading,spacing:8) {
-                        Text(camera.shotDate.formatted(date:.long,time:.shortened)).font(.headline)
-                        Text(camera.shotModel)
-                        if let exif = camera.shotProperties[kCGImagePropertyExifDictionary as String] as? [String:Any] {
-                            Text([exif[kCGImagePropertyExifLensModel as String].map{String(describing:$0)},exif[kCGImagePropertyExifFNumber as String].map{"ƒ/"+String(describing:$0)},exif[kCGImagePropertyExifExposureTime as String].map{String(describing:$0)+" s"},exif[kCGImagePropertyExifISOSpeedRatings as String].map{"ISO "+String(describing:$0)}].compactMap{$0}.joined(separator:" · ")).font(.caption)
-                        }
-                        if let data = camera.photo, let source = CGImageSourceCreateWithData(data as CFData,nil), let props = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] {
-                            Text("\(props[kCGImagePropertyPixelWidth as String] ?? "—") × \(props[kCGImagePropertyPixelHeight as String] ?? "—") · \(ByteCountFormatter.string(fromByteCount:Int64(data.count),countStyle:.file))").font(.caption)
-                        }
-                        if let exif = camera.shotProperties[kCGImagePropertyExifDictionary as String] as? [String:Any], let focal = exif[kCGImagePropertyExifFocalLenIn35mmFilm as String] { Text("等效焦距 \(String(describing:focal)) mm").font(.caption) }
-                        if let l = camera.shotLocation {
-                            PhotoLocationCard(location:l)
-                            if camera.unsaved { Button("移除拍摄位置",role:.destructive) { camera.removeShotLocation() } }
-                        }
-                        else { Text("无拍摄位置").foregroundColor(.secondary) }
-                    }.frame(maxWidth:.infinity,alignment:.leading).padding()
-                }
-                HStack {
-                    Button("删除", role: .destructive) { confirmDiscard = true }.disabled(camera.busy)
-                    Spacer()
-                    Button { showPhotoInfo.toggle() } label: { Image(systemName:"info.circle") }
-                    Button("影像手账") { showJournal = true }.disabled(camera.photo == nil || camera.busy)
-                    Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
-                }.padding()
-            }.confirmationDialog("放弃这张照片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
-                Button("删除照片", role: .destructive) { guard !camera.busy else { return }; camera.discard(); showPhoto = false }
-                Button("取消", role: .cancel) {}
-            }.sheet(isPresented: $showJournal) {
-                if let data = camera.photo, let image = UIImage(data: data) {
-                    JournalEditor(photo: image, captureDate: camera.shotDate, captureLocation: camera.shotLocation)
-                }
-            }
+                photoSheet
         }.sheet(isPresented: $showBodies) {
-            ScrollView {
-                VStack(spacing: 12) {
-                    Text("相机收藏").font(.title2.bold()).padding()
-                    Toggle("构图网格", isOn: $grid)
-                    Toggle("水平仪", isOn: $showLevel)
-                    Toggle("实时亮度直方图", isOn: $showHistogram)
-                    Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
-                    ForEach(CameraBody.allCases, id: \.self) { item in
-                        Button {
-                            withAnimation(motion) { bodyStyle = item; look = item.look }
-                            showBodies = false
-                        } label: {
-                            HStack(spacing: 16) {
-                                Image(systemName: "camera.fill").font(.system(size: 32)).foregroundColor(item.accent).frame(width: 64, height: 64).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
-                                VStack(alignment: .leading) { Text(item.rawValue).font(.headline.monospaced()); Text(item.title).font(.subheadline) }
-                                Spacer()
-                                if bodyStyle == item { Image(systemName: "checkmark.circle.fill") }
-                            }.padding(12).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
-                        }.buttonStyle(.plain)
-                    }
-                }.padding(16).frame(maxWidth: 560)
-            }.modifier(SoftCameraEdges())
+                bodyPicker
         }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true; if scenePhase == .active && !dual { camera.start() } }) {
             FinneraTutorial(page:$tutorialPage, camera:camera, selectedLook:look, selectedStrength:strength, selectedTone:tone, selectedChroma:chroma) { tutorialDone = true; showTutorial = false }
         }.onChange(of: showHistogram) { camera.setHistogramEnabled($0) }.onChange(of: showLevel) { enabled in if enabled && scenePhase == .active { level.start() } else { level.stop() } }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: dualCapture.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if showLevel { level.start() }; if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { level.stop(); cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
