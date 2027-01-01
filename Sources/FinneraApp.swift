@@ -1156,6 +1156,7 @@ struct CameraScreen: View {
     @State private var tone = 0.0
     @State private var chroma = 0.0
     @State private var showPalette = false
+    @State private var showColorFineTune = false
     @State private var showOriginal = false
     @State private var bodyStyle = CameraBody.modern
     @State private var showBodies = false
@@ -1311,7 +1312,7 @@ struct CameraScreen: View {
                 ScrollView(.horizontal, showsIndicators: false) { HStack {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
-                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘").disabled(dual || dualChanging || videoMode || camera.liveEnabled)
+                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(look.rawValue).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dual || dualChanging || videoMode || camera.liveEnabled)
                     Menu {
                         if !videoMode {
                             Menu("定时拍摄") { ForEach([0, 3, 10], id: \.self) { seconds in Button { timerSeconds = seconds } label: { if timerSeconds == seconds { Label(seconds == 0 ? "关闭" : "\(seconds) 秒", systemImage: "checkmark") } else { Text(seconds == 0 ? "关闭" : "\(seconds) 秒") } } } }.disabled(countdown > 0)
@@ -1443,7 +1444,7 @@ struct CameraScreen: View {
                     }.frame(maxWidth: 320, maxHeight: sideControls ? 120 : 220).modifier(SoftCameraEdges()).modifier(PaletteSurface())
                     .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
-                if showPalette {
+                if showPalette && showColorFineTune {
                     VStack(spacing: 8) {
                         HStack {
                             Text("影调 \(Int(tone * 100))  色彩 \(Int(chroma * 100))").font(.caption.monospacedDigit())
@@ -1475,7 +1476,14 @@ struct CameraScreen: View {
                     }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
                     .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
+                if showPalette && !videoMode && !dual && !camera.liveEnabled {
                 VStack(spacing: 6) {
+                    HStack {
+                        Text(look.rawValue).font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button { withAnimation(motion) { showColorFineTune.toggle() } } label: { Image(systemName:"slider.horizontal.3").frame(minWidth:44,minHeight:44) }.accessibilityLabel("精细调色")
+                        Button { withAnimation(motion) { showPalette = false; showColorFineTune = false } } label: { Image(systemName:"xmark").frame(minWidth:44,minHeight:44) }.accessibilityLabel("收起摄影风格")
+                    }.padding(.horizontal,8)
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(["全部", "收藏", "胶片", "数码", "人像", "电影", "风景"], id: \.self) { category in
@@ -1505,7 +1513,9 @@ struct CameraScreen: View {
                             }
                         }.padding(4)
                     }
-                }.disabled(videoMode)
+                }.padding(8).modifier(PaletteSurface())
+                    .transition(.scale(scale:0.96,anchor:.bottom).combined(with:.opacity))
+                }
                 if camera.movieAvailable || dual {
                     HStack(spacing: 24) {
                         ForEach([false, true], id: \.self) { video in
