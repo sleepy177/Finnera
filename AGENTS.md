@@ -1,0 +1,2 @@
+# Finnera
+Independent native iOS/iPadOS camera, deployment iOS 15.0. iOS 26+ native Liquid Glass and soft scroll edge effects; older systems use native material and floating dock. Concentric shapes, equal insets, compact controls, 44pt touch targets. Local-only camera and image processing. No paid APIs, no simulator without authorization. Do not modify FocusClock or FormatFlow. Deliver one unsigned device IPA; distinguish implemented features from planned features. Never claim device validation without evidence.
