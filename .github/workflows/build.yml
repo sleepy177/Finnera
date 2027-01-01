@@ -21,6 +21,12 @@ jobs:
             echo "::notice::Building standard iPhone compatibility IPA without Duo-specific SDK symbols"
           fi
       - run: brew install xcodegen
+      - name: Prepare app icon
+        run: |
+          mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
+          cp AppIcon.png Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          cp Contents.json Sources/Assets.xcassets/Contents.json
+          python3 -c 'import json; json.dump({"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}},open("Sources/Assets.xcassets/AppIcon.appiconset/Contents.json","w"))'
       - run: xcodegen generate
       - run: xcodebuild -project Finnera.xcodeproj -scheme Finnera -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$FINNERA_FLAGS" build
       - run: |
