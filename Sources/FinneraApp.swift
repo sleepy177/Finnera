@@ -16,6 +16,10 @@ enum Look: String, CaseIterable {
     func render(_ data: Data, strength: Double = 1, tone: Double = 0, chroma: Double = 0) -> Data? {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return data }
         guard let raw = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
+        return Self.context.jpegRepresentation(of: process(raw, strength: strength, tone: tone, chroma: chroma), colorSpace: CGColorSpaceCreateDeviceRGB())
+    }
+    func process(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool = false) -> CIImage {
+        guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return raw }
         let extent = raw.extent
         let amount = Float(min(max(strength, 0), 1))
         let color = CIFilter.colorControls()
@@ -54,20 +58,46 @@ enum Look: String, CaseIterable {
             vignette.intensity = 0.45 * amount
             vignette.radius = 1.2
             result = vignette.outputImage ?? result
-            if let noise = CIFilter.randomGenerator().outputImage?.cropped(to: extent) {
+            if !preview, let noise = CIFilter.randomGenerator().outputImage?.cropped(to: extent) {
                 let gray = noise.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 0])
                 let grain = gray.applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: CGFloat(amount) * 0.09)])
                 result = grain.applyingFilter("CISoftLightBlendMode", parameters: [kCIInputBackgroundImageKey: result]).cropped(to: extent)
             }
         }
-        return context.jpegRepresentation(of: result.cropped(to: extent), colorSpace: CGColorSpaceCreateDeviceRGB())
+        return result.cropped(to: extent)
     }
 }
 
-final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
+final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "finnera.capture")
     private let output = AVCapturePhotoOutput()
+    private let videoOutput = AVCaptureVideoDataOutput()
+    private let previewQueue = DispatchQueue(label: "finnera.live-filter", qos: .userInitiated)
+    private let previewContext = CIContext(options: [.cacheIntermediates: false])
+    private var previewLook: Look = .natural
+    private var previewStrength = 1.0, previewTone = 0.0, previewChroma = 0.0
+    private var lastPreviewTime = 0.0
+    @Published private(set) var filteredFrame: CGImage?
+    func updateLiveLook(_ look: Look, strength: Double, tone: Double, chroma: Double) {
+        previewQueue.async { self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
+    }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        let now = CACurrentMediaTime()
+        guard now - lastPreviewTime >= 1.0 / 24, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        lastPreviewTime = now
+        let raw = CIImage(cvPixelBuffer: buffer)
+        let scale = min(1, 960 / max(raw.extent.width, raw.extent.height))
+        let small = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let image = previewLook.process(small, strength: previewStrength, tone: previewTone, chroma: previewChroma, preview: true)
+        guard let frame = previewContext.createCGImage(image, from: image.extent) else { return }
+        DispatchQueue.main.async { self.filteredFrame = frame }
+    }
+    private func configurePreviewConnection() {
+        guard let c = videoOutput.connection(with: .video) else { return }
+        if c.isVideoOrientationSupported { c.videoOrientation = .portrait }
+        if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = input?.device.position == .front }
+    }
     private var input: AVCaptureDeviceInput?
     private var look: Look = .natural
     private var strength: Double = 1
@@ -214,6 +244,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
                     }
                     self.session.addInput(input); self.input = input
                     self.session.addOutput(self.output)
+                    self.videoOutput.alwaysDiscardsLateVideoFrames = true
+                    self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                    if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput); self.videoOutput.setSampleBufferDelegate(self, queue: self.previewQueue); self.configurePreviewConnection() }
                     self.configureZoom(device)
                     self.configurePro(device)
                     DispatchQueue.main.async { self.activeDevice = device }
@@ -275,6 +308,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
                 return
             }
             self.session.addInput(new); self.input = new
+            self.configurePreviewConnection()
             self.session.commitConfiguration()
             self.configureZoom(d); self.configurePro(d)
             DispatchQueue.main.async { self.front = next == .front; self.flash = false; self.manualExposure = false; self.activeDevice = d }
@@ -521,6 +555,7 @@ struct CameraScreen: View {
         }
         return bounds
     }
+    private func refreshLiveLook() { camera.updateLiveLook(look, strength: strength, tone: tone, chroma: chroma) }
     private func captureDock(vertical: Bool) -> some View {
         AnyCameraStack(vertical: vertical) {
             if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
@@ -543,6 +578,11 @@ struct CameraScreen: View {
                     if pinchStart == nil { pinchStart = camera.zoom }
                     camera.setZoom((pinchStart ?? 1) * value, animated: false)
                 }.onEnded { _ in pinchStart = nil })
+            if !dual, (look != .natural || tone != 0 || chroma != 0), strength > 0, let frame = camera.filteredFrame {
+                GeometryReader { geo in
+                    Image(decorative: frame, scale: 1).resizable().scaledToFill().frame(width: geo.size.width, height: geo.size.height).clipped()
+                }.ignoresSafeArea().allowsHitTesting(false)
+            }
             if dual { DualPreview(onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
             if bodyStyle != .modern && !dual {
                 GeometryReader { geo in
@@ -774,7 +814,7 @@ struct CameraScreen: View {
                     else { withAnimation(motion) { tutorialPage += 1 } }
                 }.modifier(CameraButton())
             }.padding(24).preferredColorScheme(.dark)
-        }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { camera.stop() }.onChange(of: scenePhase) { phase in
+        }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { camera.stop() }.onChange(of: scenePhase) { phase in
             if phase == .background { camera.stop(); dual = false; dualChanging = false }
             else if phase == .active && tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() }
         }
