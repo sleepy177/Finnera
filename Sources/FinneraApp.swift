@@ -284,6 +284,7 @@ final class CaptureLocation: NSObject, CLLocationManagerDelegate {
     }
 }
 final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureFileOutputRecordingDelegate {
+    weak var previewView: PreviewView?
     let session = AVCaptureSession()
     let captureLocation = CaptureLocation()
     @Published private(set) var shotDate = Date()
@@ -727,7 +728,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     func setZoom(_ value: CGFloat, animated: Bool) {
-        guard ready, value.isFinite else { return }
+        guard ready, !switching, value.isFinite else { return }
         let target = min(max(value, minZoom), maxZoom)
         if let mark = stops.first(where: { abs(log(target / $0)) < 0.025 }), abs(log(lastZoomTick / mark)) > 0.025 {
             Feedback.selection()
@@ -738,10 +739,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             do {
                 try d.lockForConfiguration()
                 defer { d.unlockForConfiguration() }
-                d.cancelVideoZoomRamp()
+                if d.isRampingVideoZoom { d.cancelVideoZoomRamp() }
                 let factor = min(max(target * self.zoomScale, d.minAvailableVideoZoomFactor), d.maxAvailableVideoZoomFactor)
                 if animated { d.ramp(toVideoZoomFactor: factor, withRate: 6) }
                 else { d.videoZoomFactor = factor }
+                if !animated {
+                    let actual = d.videoZoomFactor / self.zoomScale
+                    DispatchQueue.main.async { self.zoom = actual }
+                }
             } catch { DispatchQueue.main.async { self.message = error.localizedDescription } }
         }
     }
@@ -1208,13 +1213,9 @@ struct CameraPreview: UIViewRepresentable {
     let onRotation: (CGFloat) -> Void
     let onPreviewRotation: (CGFloat) -> Void
     var controls: Camera? = nil
-    var switchMode: ((Bool) -> Void)? = nil
     func makeCoordinator() -> Coordinator { Coordinator(onFocus) }
     final class Coordinator: NSObject {
         weak var camera: Camera?
-        var switchMode: ((Bool) -> Void)?
-        private var initialBias: Float = 0
-        private var horizontal = false
         var action: (CGPoint) -> Void
         var rotation: AnyObject?
         var direction: AnyObject?
@@ -1237,26 +1238,6 @@ struct CameraPreview: UIViewRepresentable {
             guard let v = gesture.view as? PreviewView else { return }
             camera?.showFocus(gesture.location(in: v))
             action(v.preview.captureDevicePointConverted(fromLayerPoint: gesture.location(in: v)))
-        }
-        @objc func hold(_ gesture: UILongPressGestureRecognizer) {
-            guard gesture.state == .began, let v = gesture.view as? PreviewView else { return }
-            let point = gesture.location(in: v)
-            camera?.showFocus(point)
-            camera?.lockAt(v.preview.captureDevicePointConverted(fromLayerPoint: point))
-        }
-        @objc func pan(_ gesture: UIPanGestureRecognizer) {
-            guard let camera, let view = gesture.view else { return }
-            let delta = gesture.translation(in: view)
-            if gesture.state == .began {
-                initialBias = camera.exposureBias
-                horizontal = abs(delta.x) > abs(delta.y)
-            }
-            if horizontal {
-                if gesture.state == .ended && abs(delta.x) > 55 { switchMode?(delta.x < 0) }
-            } else if gesture.state == .changed && !camera.manualExposure && !camera.locked {
-                let value = initialBias - Float(delta.y / 75)
-                camera.applyBias(min(camera.maxBias, max(camera.minBias, value)))
-            }
         }
     }
     func makeUIView(context: Context) -> PreviewView {
@@ -1281,19 +1262,19 @@ struct CameraPreview: UIViewRepresentable {
             )
         }
 #endif
-        if controls != nil {
-            let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
-            pan.maximumNumberOfTouches = 1
-            view.addGestureRecognizer(pan)
-            view.addGestureRecognizer(UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:))))
-        }
         view.preview.videoGravity = .resizeAspectFill
-        view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:))))
+        if let controls {
+            controls.previewView = view
+            view.isUserInteractionEnabled = false
+        } else {
+            // The stand-alone tutorial preview has no controls over it.
+            view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:))))
+        }
         return view
     }
     func updateUIView(_ view: PreviewView, context: Context) {
         context.coordinator.camera = controls
-        context.coordinator.switchMode = switchMode
+        controls?.previewView = view
 #if FINNERA_DUO_SDK
         if !context.coordinator.facing.isEmpty { context.coordinator.mirror(view) }
 #endif
@@ -1563,6 +1544,9 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     }
     @objc private func swap(_ g: UITapGestureRecognizer) {
         guard (swapped ? rear : front).frame.contains(g.location(in: self)) else { return }
+        swapCameras()
+    }
+    func swapCameras() {
         swapped.toggle(); setNeedsLayout()
     }
     func start() {
@@ -1681,7 +1665,6 @@ struct CameraScreen: View {
         if set.contains(item.rawValue) { set.remove(item.rawValue) } else { set.insert(item.rawValue) }
         favoriteLooks = set.sorted().joined(separator: "|")
     }
-    @State private var pinchStart: CGFloat?
     @State private var dragStart: CGFloat?
     @State private var showDial = false
     @State private var strength = 1.0
@@ -1785,7 +1768,7 @@ struct CameraScreen: View {
                             .accessibilityLabel("查看照片")
                             .modifier(PhotoOrigin(space: origin))
                     } else {
-                        Button { showLibrary = true } label: { Image(systemName: "photo.on.rectangle").frame(width: 44, height: 44) }
+                        Button { showLibrary = true } label: { toolIcon("photo.on.rectangle") }.modifier(CameraTool())
                             .disabled(camera.recording || dualCapture.recording || camera.busy || dual)
                             .accessibilityLabel("相册")
                     }
@@ -1794,9 +1777,14 @@ struct CameraScreen: View {
                         Circle().fill(videoMode ? Color.red : bodyStyle.accent).frame(width: 62, height: 62).overlay { if camera.recording || dualCapture.recording { RoundedRectangle(cornerRadius: 5).fill(.white).frame(width: 24, height: 24) } }.padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
                     }.buttonStyle(ShutterMotion()).disabled((dual ? !dualCapture.ready || dualCapture.busy : !camera.ready) || camera.busy || dualChanging).accessibilityLabel(videoMode ? ((camera.recording || dualCapture.recording) ? "停止录像" : "开始录像") : "拍照")
                     Spacer(minLength: 8)
-                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching || camera.recording || dual || dualChanging).accessibilityLabel("切换摄像头")
+                    Button {
+                        if dual { dualCapture.view?.swapCameras() } else { camera.flip() }
+                    } label: { toolIcon(dual ? "arrow.left.arrow.right" : "arrow.triangle.2.circlepath.camera") }
+                        .modifier(CameraTool()).disabled(camera.busy || camera.switching || camera.recording || dualChanging || dualCapture.busy)
+                        .accessibilityLabel(dual ? "交换双摄画面" : "切换摄像头")
                 
-        }.padding(12).modifier(PaletteSurface())
+        }.padding(.horizontal, vertical ? 0 : 18).padding(.vertical, vertical ? 12 : 4)
+            .foregroundColor(.white).tint(.white)
     }
     private var bodyPicker: some View {
             ScrollView {
@@ -1896,7 +1884,7 @@ struct CameraScreen: View {
                             Button {
                                 changeMode(video)
                             } label: {
-                                Text(LocalizedStringKey(video ? "录像" : "照片")).font(.subheadline.weight(videoMode == video ? .semibold : .regular)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 44, minHeight: 44)
+                                Text(LocalizedStringKey(video ? "录像" : "照片")).font(.subheadline.weight(.semibold)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 48, minHeight: 44).contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityAddTraits(videoMode == video ? .isSelected : [])
                         }
                     }.disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
@@ -1944,20 +1932,25 @@ struct CameraScreen: View {
     }
 
     private var zoomStops: some View {
-                HStack(spacing: 8) {
+                HStack(spacing: 0) {
                     ForEach(camera.stops, id: \.self) { mark in
                         Button { camera.setZoom(mark, animated: true) } label: {
-                            Text(String(format: "%g×", Double(mark))).font(.caption.monospacedDigit()).frame(minWidth: 44, minHeight: 44)
+                            let active = abs(log(camera.zoom / mark)) < 0.06
+                            Text(String(format: "%g×", Double(mark)))
+                                .font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
+                                .foregroundColor(active ? .yellow : .white)
+                                .frame(width: 44, height: 44)
+                                .background { if active { Circle().fill(.black.opacity(0.42)).padding(4) } }
+                                .contentShape(Rectangle())
                         }.buttonStyle(.plain)
-                        .simultaneousGesture(LongPressGesture().onEnded { _ in
+                        .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
                             withAnimation(motion) { showPro = false; showPalette = false; showDial = true }
                         })
-                        .foregroundColor(abs(log(camera.zoom / mark)) < 0.06 ? .yellow : .white)
                     }
                     Button { withAnimation(motion) { showPro = false; showPalette = false; showDial.toggle() } } label: {
                         Image(systemName: "dial.min").frame(width: 44, height: 44)
                     }.buttonStyle(.plain).accessibilityLabel("变焦刻度盘")
-                }.padding(4).modifier(FloatingSurface())
+                }.padding(.horizontal, 2).modifier(FloatingSurface())
     }
 
     private var zoomDial: some View {
@@ -2002,11 +1995,13 @@ struct CameraScreen: View {
         if let view = dualCapture.view { view.stop(completion: resume) }
         else { resume() }
     }
-    private var topControls: some View {
-                ScrollView(.horizontal, showsIndicators: false) { HStack {
-                    Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机").disabled(camera.recording || dualCapture.recording || camera.busy || dualChanging)
-                    Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
-                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(LocalizedStringKey(look.rawValue)).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dualChanging || (!dual && !camera.dataVideo) || camera.liveEnabled)
+    private func toolIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol).frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+    private var recordingActive: Bool { camera.recording || dualCapture.recording }
+    private var changing: Bool { camera.busy || camera.switching || dualCapture.busy || dualChanging }
+
+    private var shootingMenu: some View {
                     Menu {
                         if !videoMode && !dual {
                             if !camera.liveEnabled && camera.stack == .single {
@@ -2026,7 +2021,7 @@ struct CameraScreen: View {
                                 Button("16:9") { selectedRatio = 9.0 / 16.0 }
                                 Button("XPan · 65:24") { selectedRatio = 24.0 / 65.0 }
                             } }
-                        } else {
+                        } else if videoMode {
                             if camera.dataVideo || dual { Toggle("HEVC · 关闭时使用 H.264", isOn: $camera.hevc) }
                             if !dual {
                             Menu("帧率") {
@@ -2054,31 +2049,12 @@ struct CameraScreen: View {
                         Toggle("拍照显影动画", isOn: $animatePrint)
                         Toggle("触觉反馈", isOn: $haptics)
                     Toggle("风格快门音效", isOn: $shutterEffects)
-                    } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
-                    if camera.pendingMovie != nil { Button { reviewMovie = true } label: { Label("查看录像", systemImage: "play.rectangle") }.modifier(CameraButton()).disabled(camera.busy || dualCapture.busy) }
-                    if camera.liveAvailable && !dual && !videoMode {
-                        Button { camera.liveEnabled.toggle(); if camera.liveEnabled { burst = false; camera.stack = .single; showPalette = false; look = .natural; tone = 0; chroma = 0; selectedRatio = nil } } label: { Image(systemName: camera.liveEnabled ? "livephoto" : "livephoto.slash").foregroundColor(camera.liveEnabled ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("实况照片").disabled(camera.busy || camera.switching)
-                    }
-                    if dualCapture.recording {
-                        Button { dualCapture.view?.pause() } label: { Image(systemName: dualCapture.paused ? "play.fill" : "pause.fill") }
-                            .modifier(CameraButton()).accessibilityLabel(dualCapture.paused ? "继续录像" : "暂停录像")
-                    }
-                    if camera.recording && camera.dataVideo {
-                        Button { camera.pauseMovie() } label: { Image(systemName: camera.paused ? "play.fill" : "pause.fill") }
-                            .modifier(CameraButton()).accessibilityLabel(camera.paused ? "继续录像" : "暂停录像")
-                    }
-                    if videoMode && !dual && camera.activeDevice?.hasTorch == true {
-                        Button { camera.setTorch(!camera.torch) } label: {
-                            Image(systemName: camera.torch ? "flashlight.on.fill" : "flashlight.off.fill")
-                                .foregroundColor(camera.torch ? .yellow : .white)
-                        }.modifier(CameraButton()).accessibilityLabel("补光灯")
-                    }
-                    if camera.flashAvailable && !videoMode && !dual && camera.stack == .single {
-                        Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
-                    }
-                    Spacer()
-                    if AVCaptureMultiCamSession.isMultiCamSupported {
-                        Button {
+                    } label: { toolIcon("ellipsis") }
+                        .menuStyle(.button).modifier(CameraTool()).accessibilityLabel("拍摄设置")
+                        .disabled(recordingActive || changing)
+    }
+
+    private func toggleDual() {
                             guard !dualChanging, !camera.busy, !camera.recording, !dualCapture.recording, !dualCapture.busy else { return }
                             if dual { leaveDual() }
                             else {
@@ -2091,13 +2067,80 @@ struct CameraScreen: View {
                                     if scenePhase == .active { withAnimation(motion) { dual = true } }
                                 }
                             }
-                        } label: { Image(systemName: dual ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle").foregroundColor(dual ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel(dual ? "关闭双摄预览" : "开启双摄预览").disabled(dualChanging)
+    }
+
+    private var topControls: some View {
+        HStack(spacing: 8) {
+            Button { showBodies = true } label: {
+                Text(bodyStyle.rawValue).font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }.modifier(CameraTool()).accessibilityLabel("选择相机").disabled(recordingActive || changing || dual)
+            if dual {
+                Button { splitDual.toggle() } label: { toolIcon(splitDual ? "rectangle.inset.filled" : "rectangle.split.2x1") }
+                    .modifier(CameraTool(selected: splitDual)).accessibilityLabel("双摄并排")
+            } else if videoMode && camera.activeDevice?.hasTorch == true {
+                Button { camera.setTorch(!camera.torch) } label: { toolIcon(camera.torch ? "flashlight.on.fill" : "flashlight.off.fill") }
+                    .modifier(CameraTool(selected: camera.torch)).accessibilityLabel("补光灯")
+            } else if !videoMode && camera.flashAvailable && camera.stack == .single {
+                Button { camera.flash.toggle() } label: { toolIcon(camera.flash ? "bolt.fill" : "bolt.slash") }
+                    .modifier(CameraTool(selected: camera.flash)).accessibilityLabel("闪光灯")
+            }
+            Spacer(minLength: 0)
+            if camera.liveAvailable && !dual && !videoMode {
+                Button {
+                    camera.liveEnabled.toggle()
+                    if camera.liveEnabled {
+                        burst = false; camera.stack = .single; showPalette = false
+                        look = .natural; tone = 0; chroma = 0; selectedRatio = nil
                     }
-                    if camera.photo != nil {
-                        Button { camera.save() } label: { Image(systemName: "square.and.arrow.down") }
-                            .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy || !camera.unsaved)
-                    }
-                }.padding(8).modifier(CameraGlassGroup()) }.fixedSize(horizontal: false, vertical: true)
+                } label: { toolIcon(camera.liveEnabled ? "livephoto" : "livephoto.slash") }
+                    .modifier(CameraTool(selected: camera.liveEnabled)).accessibilityLabel("实况照片").disabled(changing)
+            }
+            if AVCaptureMultiCamSession.isMultiCamSupported && !recordingActive {
+                Button(action: toggleDual) { toolIcon(dual ? "xmark" : "rectangle.on.rectangle") }
+                    .modifier(CameraTool(selected: dual)).accessibilityLabel(dual ? "关闭双摄预览" : "开启双摄预览")
+                    .disabled(changing || (!dual && !camera.ready))
+            }
+            if dualCapture.recording || (camera.recording && camera.dataVideo) {
+                let paused = dual ? dualCapture.paused : camera.paused
+                Button {
+                    if dual { dualCapture.view?.pause() } else { camera.pauseMovie() }
+                } label: { toolIcon(paused ? "play.fill" : "pause.fill") }
+                    .modifier(CameraTool(selected: paused)).accessibilityLabel(paused ? "继续录像" : "暂停录像")
+            } else {
+                shootingMenu
+            }
+        }.modifier(CameraGlassGroup()).padding(.top, 6)
+    }
+
+    private var modeBar: some View {
+        HStack(spacing: 4) {
+            Button {
+                withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() }
+            } label: { toolIcon(showPro ? "xmark" : "slider.horizontal.3") }
+                .modifier(CameraTool(selected: showPro)).accessibilityLabel("专业参数").disabled(dual || dualChanging)
+            Spacer(minLength: 0)
+            if camera.movieAvailable || dual { modePicker }
+            Spacer(minLength: 0)
+            Button {
+                withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false }
+            } label: { toolIcon(showPalette ? "xmark" : "camera.filters") }
+                .modifier(CameraTool(selected: showPalette || look != .natural)).accessibilityLabel("摄影风格")
+                .disabled(dualChanging || (!dual && !camera.dataVideo) || camera.liveEnabled)
+        }.padding(.horizontal, 18)
+    }
+
+    @ViewBuilder private var draftActions: some View {
+        if camera.unsaved || camera.pendingMovie != nil {
+            HStack {
+                if camera.unsaved {
+                    Button { camera.save() } label: { Label("保存到相册", systemImage: "square.and.arrow.down") }
+                }
+                if camera.pendingMovie != nil {
+                    Button { reviewMovie = true } label: { Label("查看录像", systemImage: "play.rectangle") }
+                }
+            }.font(.subheadline.weight(.semibold)).modifier(CameraButton()).disabled(changing || recordingActive)
+        }
     }
 
     @ViewBuilder private var captureStatus: some View {
@@ -2121,7 +2164,7 @@ struct CameraScreen: View {
             GeometryReader { geometry in
                 let region = cameraControlRegion(geometry)
                 ZStack {
-            VStack {
+            VStack(spacing: 6) {
                 topControls
                 if burst && camera.stack == .single && !camera.liveEnabled && !videoMode && !dual {
                     Button("连拍 ×3 · 自动保存") { burst = false }.modifier(CameraButton()).disabled(camera.busy)
@@ -2136,12 +2179,19 @@ struct CameraScreen: View {
                         }
                     }.frame(height: 48, alignment: .bottom).padding(8).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12)).frame(maxWidth: .infinity, alignment: .leading).accessibilityLabel("实时亮度直方图")
                 }
-                Spacer()
+                if dual {
+                    Spacer(minLength: 0)
+                } else {
+                    ViewfinderInput(camera: camera, changeMode: changeMode)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .layoutPriority(-1)
+                }
                 captureStatus
+                draftActions
                 if showDial {
                 zoomDial
                 }
-                if !dual && !(sideControls && (showPro || showPalette || showDial)) { zoomStops }
+                if !dual && !showPro && !showPalette { zoomStops }
                 if showPro {
                     FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
@@ -2154,13 +2204,11 @@ struct CameraScreen: View {
                 if showPalette && !camera.liveEnabled && !(sideControls && showColorFineTune) {
                 lookPalette
                 }
-                if (camera.movieAvailable || dual) && !(sideControls && (showPro || showPalette || showDial)) {
-                modePicker
-                }
+                modeBar
                 if !sideControls { captureDock(vertical: false) }
             }.padding(.horizontal, 12).padding(.bottom, 12).padding(.trailing, sideControls ? 100 : 0)
             if sideControls { HStack { Spacer(); captureDock(vertical: true).frame(width: 88).padding(8) }.transition(.opacity) }
-                }.frame(width: region.width, height: region.height)
+                }.foregroundColor(.white).tint(.white).frame(width: region.width, height: region.height)
                  .position(x: region.midX, y: region.midY)
             }
     }
@@ -2168,11 +2216,8 @@ struct CameraScreen: View {
         GeometryReader { proxy in
             let size = Framing.fit(proxy.size, ratio: dual ? nil : (videoMode ? 9.0 / 16.0 : effectiveRatio))
             ZStack {
-                CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle, controls: camera, switchMode: changeMode)
-                    .gesture(MagnificationGesture().onChanged { value in
-                        if pinchStart == nil { pinchStart = camera.zoom }
-                        camera.setZoom((pinchStart ?? 1) * value, animated: false)
-                    }.onEnded { _ in pinchStart = nil })
+                CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle, controls: camera)
+                    .allowsHitTesting(false)
                 if !dual, let frame = camera.filteredFrame {
                     GeometryReader { geo in
                         Image(decorative: frame, scale: 1).resizable().scaledToFill().frame(width: geo.size.width, height: geo.size.height).clipped()
@@ -2201,7 +2246,7 @@ struct CameraScreen: View {
     private var captureSurface: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            viewfinder
+            if !dual { viewfinder }
             if dual { DualPreview(bridge: dualCapture, grade: Recipe(look: look, strength: strength, tone: tone, chroma: chroma), split: splitDual, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: {
                 camera.message = "双摄资源不足或设备不可用"
                 leaveDual()
@@ -2246,10 +2291,10 @@ struct CameraScreen: View {
             .onChange(of: scenePhase) { if $0 != .active { subjectEnabled = false } }
             .onDisappear { subjectEnabled = false; camera.setSubjectPreview(false) }
         } else {
-            ZStack { captureSurface; controlOverlay }
+            captureSurface.overlay { controlOverlay }
         }
 #else
-        ZStack { captureSurface; controlOverlay }
+        captureSurface.overlay { controlOverlay }
 #endif
     }
     private var presentedCamera: some View {

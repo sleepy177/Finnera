@@ -1,0 +1,87 @@
+import SwiftUI
+import AVFoundation
+
+/// This view fills only the free space BETWEEN the controls. The full-screen
+/// preview layer is display-only. Convert from this smaller view into the
+/// real preview layer so cropped viewfinders and rotation stay aligned.
+struct ViewfinderInput: UIViewRepresentable {
+    let camera: Camera
+    let changeMode: (Bool) -> Void
+
+    func makeUIView(context: Context) -> GestureSurface {
+        GestureSurface(frame: .zero)
+    }
+    func updateUIView(_ view: GestureSurface, context: Context) {
+        view.camera = camera
+        view.changeMode = changeMode
+    }
+
+    final class GestureSurface: UIView {
+        weak var camera: Camera?
+        var changeMode: ((Bool) -> Void)?
+        private var initialZoom: CGFloat = 1
+        private var initialBias: Float = 0
+        private var horizontal = false
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            let tap = UITapGestureRecognizer(target: self, action: #selector(focus(_:)))
+            let hold = UILongPressGestureRecognizer(target: self, action: #selector(lock(_:)))
+            let swipe = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
+            let pinch = UIPinchGestureRecognizer(target: self, action: #selector(zoom(_:)))
+            swipe.maximumNumberOfTouches = 1
+            tap.require(toFail: hold)
+            tap.require(toFail: swipe)
+            [tap, hold, swipe, pinch].forEach { addGestureRecognizer($0) }
+        }
+        required init?(coder: NSCoder) { nil }
+
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            guard bounds.contains(point), let camera, camera.ready, !camera.switching,
+                  let preview = camera.previewView, preview.window === window else { return false }
+            return preview.bounds.contains(convert(point, to: preview))
+        }
+        private func meter(_ gesture: UIGestureRecognizer, lock: Bool) {
+            guard let camera, let preview = camera.previewView else { return }
+            let position = gesture.location(in: preview)
+            guard preview.bounds.contains(position) else { return }
+            let point = preview.preview.captureDevicePointConverted(fromLayerPoint: position)
+            camera.showFocus(position)
+            if lock { camera.lockAt(point) } else { camera.focusAt(point) }
+        }
+        @objc private func focus(_ gesture: UITapGestureRecognizer) { meter(gesture, lock: false) }
+        @objc private func lock(_ gesture: UILongPressGestureRecognizer) {
+            if gesture.state == .began { meter(gesture, lock: true) }
+        }
+        @objc private func zoom(_ gesture: UIPinchGestureRecognizer) {
+            guard let camera else { return }
+            if gesture.state == .began { initialZoom = camera.zoom }
+            if gesture.state == .changed { camera.setZoom(initialZoom * gesture.scale, animated: false) }
+        }
+        @objc private func pan(_ gesture: UIPanGestureRecognizer) {
+            guard let camera else { return }
+            let delta = gesture.translation(in: self)
+            if gesture.state == .began {
+                initialBias = camera.exposureBias
+                horizontal = abs(delta.x) > abs(delta.y)
+            }
+            if horizontal {
+                if gesture.state == .ended && abs(delta.x) > 55 { changeMode?(delta.x < 0) }
+            } else if gesture.state == .changed && !camera.manualExposure && !camera.locked {
+                camera.applyBias(min(camera.maxBias, max(camera.minBias, initialBias - Float(delta.y / 75))))
+            }
+        }
+    }
+}
+
+struct CameraTool: ViewModifier {
+    var selected = false
+    func body(content: Content) -> some View {
+        content.buttonStyle(.plain).font(.system(size: 18, weight: .medium))
+            .foregroundColor(selected ? .yellow : .white).tint(selected ? .yellow : .white)
+            .frame(width: 44, height: 44)
+            .modifier(FloatingSurface())
+            .contentShape(Circle())
+    }
+}
