@@ -21,10 +21,10 @@ jobs:
             echo "FINNERA_FLAGS=" >> "$GITHUB_ENV"
             echo "::notice::Building standard iPhone compatibility IPA without Duo-specific SDK symbols"
           fi
-      - name: Native geometry checks and Swift parse
+      - name: Native framing, Core Image, H.264 and pause checks
         run: |
           xcrun swiftc -parse Sources/*.swift
-          xcrun swiftc Sources/Framing.swift Tests/main.swift -o "$RUNNER_TEMP/framing"
+          xcrun swiftc Sources/Framing.swift Sources/Emulsion.swift Sources/MovieRecorder.swift Tests/main.swift -o "$RUNNER_TEMP/framing"
           "$RUNNER_TEMP/framing"
       - run: brew install xcodegen
       - name: Prepare app icon
