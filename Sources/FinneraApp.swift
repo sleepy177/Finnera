@@ -124,6 +124,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let successful = error == nil || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
         DispatchQueue.main.async { self.recording = false; self.busy = false; if successful { self.pendingMovie = outputFileURL; self.message = "录像完成，请保存" } else { try? FileManager.default.removeItem(at: outputFileURL); self.message = error?.localizedDescription ?? "录像失败" } }
     }
+    func acceptDualPhoto(_ data: Data) {
+        guard !unsaved else { message = "请先处理上一张照片"; return }
+        photo = data; original = data; unsaved = true
+        do { try persistDraft(data, original: data) } catch { message = error.localizedDescription }
+    }
+    func acceptDualMovie(_ url: URL) {
+        guard pendingMovie == nil else { message = "请先保存上一段录像"; return }
+        do { try FileManager.default.createDirectory(at: Self.movieDraftURL.deletingLastPathComponent(), withIntermediateDirectories: true); try FileManager.default.moveItem(at: url, to: Self.movieDraftURL); pendingMovie = Self.movieDraftURL; message = "双摄录像完成（无声）" } catch { pendingMovie = url; message = error.localizedDescription }
+    }
     func saveMovie() {
         guard let url = pendingMovie, !busy, !recording else { return }
         busy = true
@@ -565,7 +574,98 @@ enum CameraBody: String, CaseIterable {
     }
     var ratio: CGFloat { self == .analog ? 2.0 / 3.0 : 3.0 / 4.0 }
 }
-final class DualPreviewView: UIView {
+final class DualCaptureBridge: ObservableObject {
+    weak var view: DualPreviewView?
+    @Published var ready = false
+    @Published var recording = false
+    @Published var busy = false
+}
+final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegate {
+    weak var bridge: DualCaptureBridge?
+    var onPhoto: ((Data) -> Void)?
+    var onMovie: ((URL) -> Void)?
+    var onError: ((String) -> Void)?
+    private let rearOutput = AVCaptureVideoDataOutput(), frontOutput = AVCaptureVideoDataOutput()
+    private let ci = CIContext()
+    private var rearFrame: CIImage?, frontFrame: CIImage?
+    private var composition = CGRect(x: 0.64, y: 0.1, width: 0.32, height: 0.24)
+    private var frontMain = false
+    private var canvasAspect: CGFloat = 9.0 / 16.0
+    private var writer: AVAssetWriter?
+    private var writerInput: AVAssetWriterInput?
+    private var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var movieURL: URL?
+    private var started = false
+    private var movieSize = CGSize(width: 720, height: 1280)
+    private func fit(_ image: CIImage, into rect: CGRect) -> CIImage {
+        let e = image.extent
+        let scale = max(rect.width / e.width, rect.height / e.height)
+        let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return scaled.transformed(by: CGAffineTransform(translationX: rect.midX - scaled.extent.midX, y: rect.midY - scaled.extent.midY)).cropped(to: rect)
+    }
+    private func composite(size: CGSize) -> CIImage? {
+        guard let rear = rearFrame, let front = frontFrame else { return nil }
+        let bounds = CGRect(origin: .zero, size: size)
+        let inset = CGRect(x: composition.minX * size.width, y: (1 - composition.maxY) * size.height, width: composition.width * size.width, height: composition.height * size.height)
+        return fit(frontMain ? rear : front, into: inset).composited(over: fit(frontMain ? front : rear, into: bounds)).cropped(to: bounds)
+    }
+    private func outputSize() -> CGSize {
+        let w = canvasAspect >= 1 ? 1280 : 720
+        let h = max(2, Int((CGFloat(w) / max(0.3, canvasAspect)) / 2) * 2)
+        return CGSize(width: w, height: h)
+    }
+    func takePhoto() {
+        work.async {
+            guard let image = self.composite(size: self.outputSize()), let data = self.ci.jpegRepresentation(of: image, colorSpace: CGColorSpaceCreateDeviceRGB()) else { DispatchQueue.main.async { self.onError?("双摄画面尚未就绪") }; return }
+            DispatchQueue.main.async { self.onPhoto?(data) }
+        }
+    }
+    func toggleMovie() {
+        bridge?.busy = true
+        work.async {
+            if self.writer != nil { self.finishMovie(); return }
+            do {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+                let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+                let size = self.outputSize()
+                let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height)])
+                input.expectsMediaDataInRealTime = true
+                guard writer.canAdd(input) else { throw NSError(domain: "FinneraDual", code: 1) }
+                writer.add(input)
+                self.adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height), kCVPixelBufferIOSurfacePropertiesKey as String: [:]])
+                guard writer.startWriting() else { throw writer.error ?? NSError(domain: "FinneraDual", code: 2) }
+                self.writer = writer; self.writerInput = input; self.movieURL = url; self.movieSize = size; self.started = false
+                DispatchQueue.main.async { self.bridge?.recording = true; self.bridge?.busy = false }
+            } catch { DispatchQueue.main.async { self.bridge?.busy = false; self.onError?(error.localizedDescription) } }
+        }
+    }
+    private func finishMovie() {
+        guard let writer = writer, let url = movieURL else { return }
+        let hasFrames = started
+        writerInput?.markAsFinished()
+        self.writer = nil; writerInput = nil; adaptor = nil; movieURL = nil; started = false
+        if !hasFrames { writer.cancelWriting(); try? FileManager.default.removeItem(at: url); DispatchQueue.main.async { self.bridge?.recording = false; self.bridge?.busy = false; self.onError?("录像没有有效画面") }; return }
+        writer.finishWriting {
+            DispatchQueue.main.async {
+                self.bridge?.recording = false; self.bridge?.busy = false
+                if writer.status == .completed { self.onMovie?(url) } else { self.onError?(writer.error?.localizedDescription ?? "双摄录像失败"); try? FileManager.default.removeItem(at: url) }
+            }
+        }
+    }
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let image = CIImage(cvPixelBuffer: buffer)
+        if output === rearOutput { rearFrame = image } else { frontFrame = image; return }
+        guard let writer = writer, let input = writerInput, let adaptor = adaptor, input.isReadyForMoreMediaData, let image = composite(size: movieSize) else { return }
+        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        if !started { writer.startSession(atSourceTime: time); started = true }
+        guard let pool = adaptor.pixelBufferPool else { return }
+        var pixel: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixel) == kCVReturnSuccess, let pixel = pixel else { return }
+        ci.render(image, to: pixel, bounds: image.extent, colorSpace: CGColorSpaceCreateDeviceRGB())
+        if !adaptor.append(pixel, withPresentationTime: time) { finishMovie() }
+    }
+
     private let session = AVCaptureMultiCamSession()
     private let work = DispatchQueue(label: "finnera.multicam")
     private let rear = AVCaptureVideoPreviewLayer()
@@ -600,6 +700,7 @@ final class DualPreviewView: UIView {
         inset.frame = CGRect(x: min(max(12, bounds.width-w-16+offset.x), max(12,bounds.width-w-12)), y: min(max(12, 100+offset.y), max(12,bounds.height-h-12)), width: w, height: h)
         offset = CGPoint(x: inset.frame.minX - (bounds.width-w-16), y: inset.frame.minY - 100)
         status.frame = bounds.insetBy(dx: 24, dy: 24)
+        if bounds.width > 0 && bounds.height > 0 { let f = inset.frame; let rect = CGRect(x: f.minX / bounds.width, y: f.minY / bounds.height, width: f.width / bounds.width, height: f.height / bounds.height); let swap = swapped; let aspect = bounds.width / bounds.height; work.async { self.composition = rect; self.frontMain = swap; self.canvasAspect = aspect } }
     }
     @objc private func pan(_ g: UIPanGestureRecognizer) {
         if g.state == .began && !(swapped ? rear : front).frame.contains(g.location(in: self)) { g.isEnabled = false; g.isEnabled = true; return }
@@ -632,18 +733,34 @@ final class DualPreviewView: UIView {
                 let connection = AVCaptureConnection(inputPort: port, videoPreviewLayer: preview)
                 guard self.session.canAddConnection(connection) else { valid = false; break }
                 self.session.addConnection(connection)
+                if connection.isVideoOrientationSupported { connection.videoOrientation = .portrait }
+                let dataOutput = position == .back ? self.rearOutput : self.frontOutput
+                dataOutput.alwaysDiscardsLateVideoFrames = true
+                dataOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                guard self.session.canAddOutput(dataOutput) else { valid = false; break }
+                self.session.addOutputWithNoConnections(dataOutput)
+                let dataConnection = AVCaptureConnection(inputPorts: [port], output: dataOutput)
+                guard self.session.canAddConnection(dataConnection) else { valid = false; break }
+                self.session.addConnection(dataConnection)
+                if dataConnection.isVideoOrientationSupported { dataConnection.videoOrientation = .portrait }
+                if position == .front && dataConnection.isVideoMirroringSupported { dataConnection.automaticallyAdjustsVideoMirroring = false; dataConnection.isVideoMirrored = true }
+                dataOutput.setSampleBufferDelegate(self, queue: self.work)
                 if position == .front && connection.isVideoMirroringSupported { connection.automaticallyAdjustsVideoMirroring = false; connection.isVideoMirrored = true }
             }
             self.session.commitConfiguration()
-            if valid && self.session.hardwareCost <= 1 && self.session.systemPressureCost <= 1 { self.session.startRunning(); if !self.session.isRunning { self.fail() } } else { self.fail() }
+            if valid && self.session.hardwareCost <= 1 && self.session.systemPressureCost <= 1 { self.session.startRunning(); if !self.session.isRunning { self.fail() } else { DispatchQueue.main.async { self.bridge?.ready = true } } } else { self.fail() }
         }
     }
     private func fail() { DispatchQueue.main.async { self.status.text = "双摄暂不可用，正在恢复普通相机"; self.onFailure?() } }
-    func stop() { work.async { if self.session.isRunning { self.session.stopRunning() } } }
+    func stop() { bridge?.ready = false; work.async { if self.writer != nil { self.finishMovie() }; if self.session.isRunning { self.session.stopRunning() } } }
 }
 struct DualPreview: UIViewRepresentable {
+    let bridge: DualCaptureBridge
+    let onPhoto: (Data) -> Void
+    let onMovie: (URL) -> Void
+    let onError: (String) -> Void
     let onFailure: () -> Void
-    func makeUIView(context: Context) -> DualPreviewView { let v = DualPreviewView(); v.onFailure = onFailure; v.start(); return v }
+    func makeUIView(context: Context) -> DualPreviewView { let v = DualPreviewView(); v.bridge = bridge; bridge.view = v; v.onPhoto = onPhoto; v.onMovie = onMovie; v.onError = onError; v.onFailure = onFailure; v.start(); return v }
     func updateUIView(_ uiView: DualPreviewView, context: Context) {}
     static func dismantleUIView(_ uiView: DualPreviewView, coordinator: ()) { uiView.stop() }
 }
@@ -666,6 +783,7 @@ final class CameraLevel: ObservableObject {
 }
 struct CameraScreen: View {
     @StateObject private var camera = Camera()
+    @StateObject private var dualCapture = DualCaptureBridge()
     @StateObject private var level = CameraLevel()
     @AppStorage("finnera.level.enabled") private var showLevel = false
     @State private var look = Look.natural
@@ -759,9 +877,9 @@ struct CameraScreen: View {
                         Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
                     } else { Color.clear.frame(width: 44, height: 44) }
                     Spacer(minLength: 8)
-                    Button { if videoMode { camera.toggleRecording() } else { triggerShutter() } } label: {
-                        Circle().fill(videoMode ? Color.red : bodyStyle.accent).frame(width: 62, height: 62).overlay { if camera.recording { RoundedRectangle(cornerRadius: 5).fill(.white).frame(width: 24, height: 24) } }.padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
-                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy || dual || dualChanging).accessibilityLabel(videoMode ? (camera.recording ? "停止录像" : "开始录像") : "拍照")
+                    Button { if dual { if videoMode { if camera.pendingMovie == nil { dualCapture.view?.toggleMovie() } else { camera.message = "请先保存上一段录像" } } else if !camera.unsaved { dualCapture.view?.takePhoto() } else { camera.message = "请先处理上一张照片" } } else if videoMode { camera.toggleRecording() } else { triggerShutter() } } label: {
+                        Circle().fill(videoMode ? Color.red : bodyStyle.accent).frame(width: 62, height: 62).overlay { if camera.recording || dualCapture.recording { RoundedRectangle(cornerRadius: 5).fill(.white).frame(width: 24, height: 24) } }.padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                    }.buttonStyle(ShutterMotion()).disabled((dual ? !dualCapture.ready || dualCapture.busy : !camera.ready) || camera.busy || dualChanging).accessibilityLabel(videoMode ? (camera.recording ? "停止录像" : "开始录像") : "拍照")
                     Spacer(minLength: 8)
                     Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching || camera.recording || dual || dualChanging).accessibilityLabel("切换摄像头")
                 
@@ -780,7 +898,7 @@ struct CameraScreen: View {
                     Image(decorative: frame, scale: 1).resizable().scaledToFill().frame(width: geo.size.width, height: geo.size.height).clipped()
                 }.ignoresSafeArea().allowsHitTesting(false)
             }
-            if dual { DualPreview(onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
+            if dual { DualPreview(bridge: dualCapture, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
             if let framingRatio = effectiveRatio, !dual {
                 GeometryReader { geo in
                     let ratio = geo.size.width > geo.size.height ? 1 / framingRatio : framingRatio
@@ -848,7 +966,7 @@ struct CameraScreen: View {
                         Toggle("构图网格", isOn: $grid)
                         Toggle("水平仪", isOn: $showLevel)
                         Toggle("亮度直方图", isOn: $showHistogram)
-                    } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || camera.busy || dualChanging)
+                    } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
                     if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
@@ -856,7 +974,7 @@ struct CameraScreen: View {
                     Spacer()
                     if AVCaptureMultiCamSession.isMultiCamSupported {
                         Button {
-                            guard !dualChanging, !camera.busy, !camera.recording else { return }
+                            guard !dualChanging, !camera.busy, !camera.recording, !dualCapture.recording, !dualCapture.busy else { return }
                             dualChanging = true
                             if dual { withAnimation(motion) { dual = false }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }
                             else { withAnimation(motion) { showPro = false; showPalette = false; showDial = false }; camera.stop { guard scenePhase == .active, dualChanging else { return }; withAnimation(motion) { dual = true }; dualChanging = false } }
@@ -998,14 +1116,14 @@ struct CameraScreen: View {
                         }.modifier(CameraButton())
                     }
                 }.padding(4) }.disabled(videoMode)
-                if camera.movieAvailable && !dual {
+                if camera.movieAvailable || dual {
                     HStack(spacing: 24) {
                         ForEach([false, true], id: \.self) { video in
                             Button {
                                 guard videoMode != video else { return }
                                 cancelCountdown(); videoMode = video
                                 if video { look = .natural; tone = 0; chroma = 0; showPalette = false }
-                                camera.setVideoMode(video, quality: camera.videoQuality)
+                                if !dual { camera.setVideoMode(video, quality: camera.videoQuality) }
                             } label: {
                                 Text(video ? "录像" : "照片").font(.subheadline.weight(videoMode == video ? .semibold : .regular)).foregroundColor(videoMode == video ? .yellow : .white).frame(minWidth: 44, minHeight: 44)
                             }.buttonStyle(.plain).accessibilityAddTraits(videoMode == video ? .isSelected : [])
