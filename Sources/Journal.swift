@@ -668,6 +668,8 @@ struct FreeJournalBoard: View {
     @State private var erasing = false
     @State private var penKind = 0
     @State private var saveTask: Task<Void, Never>?
+    @State private var cropEditor = false
+    @State private var cropValue: CGFloat = 1
     @State private var opacityEditor = false
     @State private var opacityValue = 1.0
     @State private var guideX: CGFloat?
@@ -703,7 +705,13 @@ struct FreeJournalBoard: View {
                 if let y = guideY { Path { path in let py = geo.size.height / 2 + pan.height + y * scale; path.move(to: CGPoint(x: 0, y: py)); path.addLine(to: CGPoint(x: geo.size.width, y: py)) }.stroke(.blue, style: StrokeStyle(lineWidth: 1, dash: [4, 4])).allowsHitTesting(false) }
                 FreeJournalInk(canvas: inkCanvas, data: $inkData, active: drawingMode,
                                offset: CGSize(width: geo.size.width / 2 + pan.width + panDelta.width, height: geo.size.height / 2 + pan.height + panDelta.height),
-                               scale: scale, color: UIColor(inkColor), width: inkWidth, erasing: erasing, penKind: penKind)
+                               scale: scale, color: UIColor(inkColor), width: inkWidth, erasing: erasing, penKind: penKind,
+                               navigate: { delta, factor, anchor in
+                                   let old = zoom; let next = min(8, max(0.1, old * factor)); let ratio = next / old
+                                   pan.width = anchor.x - geo.size.width / 2 - (anchor.x - geo.size.width / 2 - pan.width) * ratio + delta.x
+                                   pan.height = anchor.y - geo.size.height / 2 - (anchor.y - geo.size.height / 2 - pan.height) * ratio + delta.y
+                                   zoom = next
+                               })
                     .allowsHitTesting(drawingMode)
                 VStack {
                     HStack {
@@ -717,14 +725,12 @@ struct FreeJournalBoard: View {
                     if let id = selected, let item = items.first(where: { $0.id == id }) {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack {
-                                Button("缩小") { mutate(id) { $0.width = max(24, $0.width / 1.15); $0.height = max(24, $0.height / 1.15) } }.disabled(item.locked)
-                                Button("放大") { mutate(id) { $0.width = min(8000, $0.width * 1.15); $0.height = min(8000, $0.height * 1.15) } }.disabled(item.locked)
-                                Button("旋转") { mutate(id) { $0.angle += 15 } }.disabled(item.locked)
+                                Button("缩小") { transformGroup(id, factor: 1 / 1.15, degrees: 0) }.disabled(item.locked)
+                                Button("放大") { transformGroup(id, factor: 1.15, degrees: 0) }.disabled(item.locked)
+                                Button("旋转") { transformGroup(id, factor: 1, degrees: 15) }.disabled(item.locked)
                                 Button("透明度") { opacityValue = item.opacity ?? 1; opacityEditor = true }.disabled(item.locked)
                                 if item.photo != nil {
-                                    Menu("裁剪") {
-                                        ForEach([100, 85, 70, 50], id: \.self) { n in Button("\(n)%") { mutate(id) { $0.crop = CGFloat(n) / 100 } } }
-                                    }.disabled(item.locked)
+                                    Button("裁剪") { cropValue = item.crop ?? 1; cropEditor = true }.disabled(item.locked)
                                 }
                                 Button(item.locked ? "解锁" : "锁定") { mutate(id) { $0.locked.toggle() } }
                                 Button("置顶") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { let value = items.remove(at: i); items.append(value) } }
@@ -761,6 +767,16 @@ struct FreeJournalBoard: View {
             }
             .clipped()
             .simultaneousGesture(MagnifyGesture().updating($zoomDelta) { value, state, _ in if !drawingMode { state = value.magnification } }.onEnded { value in if !drawingMode { zoom = min(8, max(0.1, zoom * value.magnification)) } })
+        }
+        .sheet(isPresented: $cropEditor) {
+            VStack(spacing: 16) {
+                Text("裁剪").font(.headline)
+                if let item = items.first(where: { $0.id == selected }), let data = item.photo {
+                    FreeJournalPreview(id: item.id, data: data).scaleEffect(1 / cropValue).frame(width: 260, height: 260).clipped()
+                }
+                Slider(value: $cropValue, in: 0.5...1)
+                Button("应用") { if let id = selected { mutate(id) { $0.crop = cropValue } }; cropEditor = false }
+            }.padding(24).presentationDetents([.medium])
         }
         .sheet(isPresented: $opacityEditor) {
             VStack(spacing: 24) {
@@ -909,6 +925,21 @@ struct FreeJournalBoard: View {
         checkpoint()
         for i in items.indices { if let group = items[i].group, groups.contains(group) { items[i].group = nil } }
     }
+    private func transformGroup(_ id: UUID, factor: CGFloat, degrees: Double) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        let indices = items.indices.filter { items[$0].id == id || (item.group != nil && items[$0].group == item.group) }
+        guard !indices.isEmpty, !indices.contains(where: { items[$0].locked }) else { return }
+        let cx = indices.reduce(CGFloat.zero) { $0 + items[$1].x } / CGFloat(indices.count)
+        let cy = indices.reduce(CGFloat.zero) { $0 + items[$1].y } / CGFloat(indices.count)
+        let a = CGFloat(degrees * .pi / 180)
+        guard indices.allSatisfy({ (24...8000).contains(items[$0].width * factor) && (24...8000).contains(items[$0].height * factor) }) else { return }
+        checkpoint()
+        for i in indices {
+            let x = (items[i].x - cx) * factor, y = (items[i].y - cy) * factor
+            items[i].x = cx + x * cos(a) - y * sin(a); items[i].y = cy + x * sin(a) + y * cos(a)
+            items[i].width *= factor; items[i].height *= factor; items[i].angle += degrees
+        }
+    }
     private func mutate(_ id: UUID, _ change: (inout FreeJournalItem) -> Void) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         checkpoint(); change(&items[i])
@@ -923,9 +954,10 @@ struct FreeJournalBoard: View {
         }
     }
     private func deleteDraft(_ url: URL) {
+        saveTask?.cancel(); saveTask = nil
         do {
             try FileManager.default.removeItem(at: url)
-            if url.deletingPathExtension().lastPathComponent == boardID.uuidString { boardID = UUID(); boardName = "未命名手帐"; items = []; inkData = Data(); inkCanvas.drawing = PKDrawing(); undo = []; redo = []; selected = nil }
+            if url.deletingPathExtension().lastPathComponent == boardID.uuidString { boardID = UUID(); boardName = "未命名手帐"; items = []; applyingHistory = !inkData.isEmpty; lastInk = Data(); inkData = Data(); inkCanvas.drawing = PKDrawing(); undo = []; redo = []; selected = nil }
             refreshDrafts()
         } catch { status = error.localizedDescription }
     }
@@ -991,6 +1023,7 @@ private struct FreeJournalInk: UIViewRepresentable {
     let width: CGFloat
     let erasing: Bool
     let penKind: Int
+    let navigate: (CGPoint, CGFloat, CGPoint) -> Void
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     func makeUIView(context: Context) -> PKCanvasView {
         canvas.backgroundColor = .clear
@@ -998,6 +1031,11 @@ private struct FreeJournalInk: UIViewRepresentable {
         canvas.drawingPolicy = .anyInput
         canvas.isScrollEnabled = false
         canvas.delegate = context.coordinator
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.panCanvas(_:)))
+        pan.minimumNumberOfTouches = 2; pan.maximumNumberOfTouches = 2; pan.delegate = context.coordinator
+        let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pinchCanvas(_:)))
+        pinch.delegate = context.coordinator
+        canvas.addGestureRecognizer(pan); canvas.addGestureRecognizer(pinch)
         return canvas
     }
     func updateUIView(_ view: PKCanvasView, context: Context) {
@@ -1013,13 +1051,22 @@ private struct FreeJournalInk: UIViewRepresentable {
             c.updating = false
         }
     }
-    final class Coordinator: NSObject, PKCanvasViewDelegate {
+    final class Coordinator: NSObject, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
         var parent: FreeJournalInk
         var offset = CGSize.zero
         var scale: CGFloat = 1
         var world = Data()
         var updating = false
         init(_ parent: FreeJournalInk) { self.parent = parent }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { (gestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer is UIPinchGestureRecognizer) || (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIPanGestureRecognizer) }
+        @objc func panCanvas(_ gesture: UIPanGestureRecognizer) {
+            guard parent.active, gesture.state == .changed, let view = gesture.view else { return }
+            parent.navigate(gesture.translation(in: view), 1, gesture.location(in: view)); gesture.setTranslation(.zero, in: view)
+        }
+        @objc func pinchCanvas(_ gesture: UIPinchGestureRecognizer) {
+            guard parent.active, gesture.state == .changed, let view = gesture.view else { return }
+            parent.navigate(.zero, gesture.scale, gesture.location(in: view)); gesture.scale = 1
+        }
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
             guard !updating, scale > 0 else { return }
             let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: offset.width, ty: offset.height)
