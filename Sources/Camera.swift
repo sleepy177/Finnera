@@ -22,7 +22,7 @@ final class CaptureLocation: NSObject, CLLocationManagerDelegate {
         return l
     }
 }
-final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureFileOutputRecordingDelegate {
+final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureFileOutputRecordingDelegate {
     weak var previewView: PreviewView?
     let session = AVCaptureSession()
     let captureLocation = CaptureLocation()
@@ -50,21 +50,45 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var liveAvailable = false
     @Published var stack = CaptureStack.single
     @Published private(set) var canBracket = false
-    private var activeStack = CaptureStack.single
-    private var frames: [ExposureFrame] = []
-    private var liveCapture = false
+    private var currentRequest: StillRequest?
     private var pairedDraft = false
-    private var liveStill: Data?
-    private var liveMovie: URL?
     private(set) var draftMotion: URL?
     private(set) var rawData: Data?
-    private var capturedRaw: Data?
+    @Published private(set) var formats: [StillEncoding] = []
+    @Published private(set) var lenses: [CaptureLens] = []
+    @Published private(set) var maxPhotoMP: Int?
+    @Published var largestPhoto = false
+    @Published var encoding: StillEncoding = .jpeg
     private func refreshLiveSupport() {
-        let brackets = output.maxBracketedCapturePhotoCount >= 3 && output.availablePhotoCodecTypes.contains(.jpeg)
-        DispatchQueue.main.async { self.canBracket = brackets; if !brackets { self.stack = .single } }
-        let supported = output.isLivePhotoCaptureSupported && session.sessionPreset == .photo
+        guard let device = input?.device, session.outputs.contains(output) else { return }
+        let photographic = session.sessionPreset == .photo
+        if photographic && output.isAppleProRAWSupported && !output.isAppleProRAWEnabled { output.isAppleProRAWEnabled = true }
+        let sizes = StillPlan.sizes(device)
+        if photographic, let size = sizes.last,
+           size.width != output.maxPhotoDimensions.width || size.height != output.maxPhotoDimensions.height {
+            output.maxPhotoDimensions = size
+        }
+        let formats = photographic ? StillPlan.formats(output) : []
+        let modes = CaptureLens.devices(device.position).map(CaptureLens.init)
+        let supported = photographic && output.isLivePhotoCaptureSupported
         if supported && !output.isLivePhotoCaptureEnabled { output.isLivePhotoCaptureEnabled = true }
-        DispatchQueue.main.async { self.liveAvailable = supported; if !supported { self.liveEnabled = false } }
+        let available = supported && output.isLivePhotoCaptureEnabled
+        let brackets = photographic && output.maxBracketedCapturePhotoCount >= 3 && output.availablePhotoCodecTypes.contains(.jpeg)
+        let maximum = sizes.last.map { Int((Double($0.width) * Double($0.height) / 1_000_000).rounded()) }
+        DispatchQueue.main.async {
+            self.liveAvailable = available
+            self.lenses = modes
+            if !available { self.liveEnabled = false }
+            guard photographic else { return }
+            self.canBracket = brackets
+            if !brackets { self.stack = .single }
+            self.formats = formats
+            self.maxPhotoMP = sizes.count > 1 ? maximum : nil
+            if !formats.contains(self.encoding), let fallback = formats.first {
+                self.encoding = fallback
+                self.message = "当前镜头已切换为 " + fallback.rawValue
+            }
+        }
     }
     private let movieOutput = AVCaptureMovieFileOutput()
     @Published private(set) var recording = false
@@ -416,13 +440,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = mirrorCapture }
     }
     private var input: AVCaptureDeviceInput?
-    private var captureRecipe = Recipe()
     private(set) var recipe = Recipe()
     private var fused: Data?
     var editSource: Data? { fused ?? original }
     var canEdit: Bool { original != nil && !pairedDraft && !busy && !recording }
     private(set) var draft: Moment?
     private var sourceID: UUID?
+    var resourceID: UUID? { draft?.id ?? sourceID }
     private var origin: Moment.Origin = .camera
     private var exportedID: String?
     private var systemWriteSucceeded = false
@@ -483,12 +507,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                         motion: draftMotion, parent: sourceID)
     }
     private func receive(_ image: Data, original: Data, recipe: Recipe, origin: Moment.Origin = .camera,
-                         fusion: Data? = nil, raw: Data? = nil, motion: URL? = nil, series: Int = 0) {
+                         fusion: Data? = nil, raw: Data? = nil, motion: URL? = nil, series: Int = 0, archived: Moment? = nil) {
         self.recipe = recipe; self.origin = origin
         sourceID = nil; draft = nil; exportedID = nil; systemWriteSucceeded = false
         fused = fusion; rawData = raw; draftMotion = motion; pairedDraft = motion != nil
         self.original = original; photo = image; unsaved = true; busy = true
         if series <= 1 { showDevelopment(image, ratio: recipe.ratio) }
+        if let archived {
+            draft = archived
+            busy = false
+            if series > 0 { save(continueSeries: series - 1) }
+            return
+        }
         Task { @MainActor in
             do {
                 let packet = try makePacket(image, original: original)
@@ -542,6 +572,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var maxZoom: CGFloat = 1
     @Published var stops: [CGFloat] = [1]
     @Published private(set) var zoomScaleModel = ZoomScale(minimum: 1, maximum: 1, multiplier: 1, switches: [])
+    @Published private(set) var baseFocal: CGFloat = 0
     private var zoomScale: CGFloat = 1
     private var zoomObservation: NSKeyValueObservation?
     private var lastZoomTick: CGFloat = 1
@@ -554,15 +585,17 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             multiplier = 1 / max(1, switches.first ?? 1)
         } else { multiplier = 1 }
         let model = ZoomScale(minimum: device.minAvailableVideoZoomFactor, maximum: device.maxAvailableVideoZoomFactor,
-                              multiplier: multiplier, switches: switches)
+                              multiplier: multiplier, switches: switches, native: device.activeFormat.secondaryNativeResolutionZoomFactors)
         let scale = 1 / multiplier
+        let fov = CGFloat(device.activeFormat.videoFieldOfView) * .pi / 180
+        let focal = fov > 0 && fov < .pi ? 18 * scale / tan(fov / 2) : 0
         zoomScale = scale
         zoomObservation?.invalidate()
         if reset, (try? device.lockForConfiguration()) != nil {
             device.videoZoomFactor = min(max(scale, device.minAvailableVideoZoomFactor), device.maxAvailableVideoZoomFactor)
             device.unlockForConfiguration()
         }
-        DispatchQueue.main.async { self.zoomScaleModel = model; self.minZoom = model.lower; self.maxZoom = model.upper; self.stops = model.stops; self.flashAvailable = device.hasFlash }
+        DispatchQueue.main.async { self.baseFocal = focal; self.zoomScaleModel = model; self.minZoom = model.lower; self.maxZoom = model.upper; self.stops = model.stops; self.flashAvailable = device.hasFlash }
         zoomObservation = device.observe(\.videoZoomFactor, options: [.initial, .new]) { [weak self] d, _ in
             let value = d.videoZoomFactor / scale
             DispatchQueue.main.async { self?.zoom = value }
@@ -635,7 +668,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             let iso = device.iso, time = device.exposureDuration.seconds, position = device.lensPosition
             let ev = device.exposureTargetBias
             let gains = device.deviceWhiteBalanceGains
-            let white = device.temperatureAndTintValues(for: gains)
+            let bound = device.maxWhiteBalanceGain
+            let read = AVCaptureDevice.WhiteBalanceGains(
+                redGain: max(1, min(gains.redGain, bound)),
+                greenGain: max(1, min(gains.greenGain, bound)),
+                blueGain: max(1, min(gains.blueGain, bound)))
+            let white = device.temperatureAndTintValues(for: read)
             let manual = device.exposureMode == .custom
             let focusLocked = device.focusMode == .locked
             let wbLocked = device.whiteBalanceMode == .locked
@@ -685,7 +723,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         adjustDevice { d in d.setExposureTargetBias(min(max(value, d.minExposureTargetBias), d.maxExposureTargetBias), completionHandler: nil) }
     }
     func applyExposure() {
-        locked = false
+        lockRequest = nil; locked = false
         let manual = manualExposure, i = iso, t = shutter
         adjustDevice { d in
             if manual && d.isExposureModeSupported(.custom) {
@@ -700,12 +738,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let value = min(1, max(0, value))
         focus = value
         manualFocus = true
-        locked = false
+        lockRequest = nil; locked = false
         adjustDevice { d in
             if d.isLockingFocusWithCustomLensPositionSupported { d.setFocusModeLocked(lensPosition: value, completionHandler: nil) }
         }
     }
     func autoFocus() {
+        lockRequest = nil; locked = false
         manualFocus = false
         adjustDevice { d in
             if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
@@ -795,10 +834,6 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
     }
-    func photoOutput(_ output: AVCapturePhotoOutput, willCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
-        let cue = liveCapture ? nil : ShutterSound.Cue.select(captureRecipe)
-        DispatchQueue.main.async { self.shutterFeedback(cue) }
-    }
     func shutterFeedback(_ cue: ShutterSound.Cue?) {
         shutterPulse += 1
         shutterSounds.play(cue)
@@ -881,19 +916,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?, series: Int = 0) {
         guard ready, !busy, !switching, !recording else { message = "相机正在准备或处理，请稍后重试"; return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
-        remaining = series
-        cancelDevelopment()
-        shotDate = Date(); shotLocation = captureLocation.current
-        busy = true; message = ""
-        if series > 0 { message = "连拍 · \(4-series)/3" }
-        let mode = stack
-        guard mode == .single || (!manualExposure && !liveEnabled && !flash && canBracket) else {
-            busy = false; message = "多帧模式需要自动曝光，请关闭闪光灯和实况"; return
+        guard stack == .single || (!manualExposure && !liveEnabled && !flash && canBracket) else {
+            message = "多帧模式需要自动曝光，请关闭闪光灯和实况"; return
         }
-        let useFlash = flash
-        let useLive = liveEnabled
-        let settingsSnapshot = Recipe(look: look, strength: strength, tone: tone, chroma: chroma, ratio: ratio, portrait: portrait)
-        if useLive && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+        guard !encoding.includesRAW || (!liveEnabled && !flash && series == 0 && stack == .single) else {
+            message = "RAW 需使用标准单张拍摄"; return
+        }
+        if liveEnabled && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            busy = true
             AVCaptureDevice.requestAccess(for: .audio) { _ in
                 DispatchQueue.main.async {
                     self.busy = false
@@ -903,96 +933,99 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
             return
         }
-        queue.async {
-            guard self.wantsRunning, self.session.isRunning, self.output.connection(with: .video)?.isActive == true else { DispatchQueue.main.async { self.busy = false; self.message = "相机尚未准备就绪" }; return }
-            self.captureRecipe = settingsSnapshot
-            if let c = self.output.connection(with: .video) {
-                if c.isVideoRotationAngleSupported(self.captureAngle) { c.videoRotationAngle = self.captureAngle }
-                if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = self.mirrorCapture }
-            }
-            let settings: AVCapturePhotoSettings
-            if mode == .single {
-                settings = AVCapturePhotoSettings()
-                settings.photoQualityPrioritization = series > 0 ? .balanced : .quality
-            } else {
-                guard let device = self.input?.device, self.output.maxBracketedCapturePhotoCount >= 3,
-                      let stack = mode.settings(device: device) else {
-                    DispatchQueue.main.async { self.busy = false; self.message = "当前镜头不支持多帧曝光" }
-                    return
-                }
-                settings = stack
-                DispatchQueue.main.async { self.message = "请保持稳定 · 0/3" }
-            }
-            self.frames.removeAll()
-            self.activeStack = mode
-            if useLive && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && self.audioInput == nil, let mic = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: mic) {
-                self.session.beginConfiguration(); if self.session.canAddInput(input) { self.session.addInput(input); self.audioInput = input }; self.session.commitConfiguration(); self.refreshLiveSupport()
-            }
-            self.liveCapture = useLive && self.output.isLivePhotoCaptureEnabled && self.output.isLivePhotoCaptureSupported
-            if useLive && !self.liveCapture { DispatchQueue.main.async { self.busy = false; self.message = "当前配置不支持实况照片" }; return }
-            self.liveStill = nil; self.liveMovie = nil
-            if self.liveCapture { settings.livePhotoMovieFileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov") }
-            if useFlash && self.output.supportedFlashModes.contains(.on) { settings.flashMode = .on }
-            self.output.capturePhoto(with: settings, delegate: self)
-        }
+        remaining = series
+        cancelDevelopment()
+        shotDate = Date(); shotLocation = captureLocation.current
+        busy = true; message = ""
+        if series > 0 { message = "连拍 · \(4-series)/3" }
+        let settings = Recipe(look: look, strength: strength, tone: tone, chroma: chroma,
+                              ratio: ratio, portrait: portrait, encoding: encoding, seed: .random(in: .min ... .max))
+        let plan = StillPlan(codec: encoding, mode: stack, flash: flash, live: liveEnabled,
+                             burst: series > 0, largest: largestPhoto, recipe: settings)
+        queue.async { self.performCapture(plan) }
     }
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        let original = photo.fileDataRepresentation()
-        if liveCapture { liveStill = error == nil ? original : nil; return }
-        if let original {
-            let bias = (photo.bracketSettings as? AVCaptureAutoExposureBracketedStillImageSettings)?.exposureTargetBias ?? 0
-            frames.append(ExposureFrame(data: original, bias: bias))
-            if activeStack != .single {
-                let count = frames.count
-                DispatchQueue.main.async { self.message = count == 3 ? "正在对齐合成…" : "请保持稳定 · \(count)/3" }
-            }
-        }
-    }
-
-    private func resolveStill(_ error: Error?) {
-        let snapshot = captureRecipe, mode = activeStack
-        let captured = frames, raw = capturedRaw
-        capturedRaw = nil
-        frames.removeAll()
-        guard let original = captured.first?.data else {
-            DispatchQueue.main.async { self.busy = false; self.message = error?.localizedDescription ?? "未收到有效照片" }
+    private func performCapture(_ plan: StillPlan) {
+        guard wantsRunning, session.isRunning, let device = input?.device,
+              currentRequest == nil, output.connection(with: .video)?.isActive == true else {
+            DispatchQueue.main.async { self.busy = false; self.message = "相机尚未准备就绪" }
             return
         }
-        DispatchQueue.global(qos: .userInitiated).async {
-            var base: Data?
-            if mode != .single, captured.count == 3, let merged = Fusion.combine(captured, mode: mode) {
-                base = Look.context.jpegRepresentation(of: merged, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
-                    options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.99])
-            }
-            let master = base
-            let data = snapshot.render(master ?? original)
-            DispatchQueue.main.async {
-                self.busy = false
-                self.message = mode != .single && master == nil ? "无法可靠合成，已保留单帧" : ""
-                if data == nil { self.message = "处理失败，已保留原片" }
-                let series = data != nil && error == nil ? self.remaining : 0
-                self.remaining = 0
-                self.receive(data ?? original, original: original, recipe: data == nil ? Recipe() : snapshot,
-                             fusion: master, raw: raw, series: series)
-            }
+        if plan.live && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && audioInput == nil,
+           let mic = AVCaptureDevice.default(for: .audio), let audio = try? AVCaptureDeviceInput(device: mic) {
+            session.beginConfiguration()
+            if session.canAddInput(audio) { session.addInput(audio); audioInput = audio }
+            session.commitConfiguration()
+            refreshLiveSupport()
         }
+        guard let connection = output.connection(with: .video), connection.isActive,
+              let settings = plan.settings(output: output, device: device) else {
+            refreshLiveSupport()
+            DispatchQueue.main.async { self.busy = false; self.message = "当前镜头或格式不可用，请重新选择" }
+            return
+        }
+        if connection.isVideoRotationAngleSupported(captureAngle) { connection.videoRotationAngle = captureAngle }
+        if connection.isVideoMirroringSupported {
+            connection.automaticallyAdjustsVideoMirroring = false
+            connection.isVideoMirrored = mirrorCapture
+        }
+        if plan.mode != .single { DispatchQueue.main.async { self.message = "请保持稳定 · 0/3" } }
+        let request = StillRequest(fired: { [weak self] in
+            DispatchQueue.main.async { self?.shutterFeedback(plan.live ? nil : ShutterSound.Cue.select(plan.recipe)) }
+        }, progress: { [weak self] count in
+            if plan.mode != .single {
+                DispatchQueue.main.async { self?.message = count == 3 ? "正在对齐合成…" : "请保持稳定 · \(count)/3" }
+            }
+        }, completed: { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                self.currentRequest = nil
+                Task { @MainActor in await self.finishStill(result, plan: plan) }
+            }
+        })
+        currentRequest = request
+        output.capturePhoto(with: settings, delegate: request)
     }
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL, duration: CMTime, photoDisplayTime: CMTime, resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        if error == nil { liveMovie = outputFileURL } else { try? FileManager.default.removeItem(at: outputFileURL) }
-    }
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        guard liveCapture else { resolveStill(error); return }
-        let still = liveStill, movie = liveMovie
-        liveCapture = false; liveStill = nil; liveMovie = nil
-        DispatchQueue.main.async {
-            guard let still else {
-                self.busy = false
-                self.message = error?.localizedDescription ?? "实况照片拍摄失败"
+    @MainActor private func finishStill(_ result: StillResult, plan: StillPlan) async {
+        guard let original = result.anchor ?? result.raw else {
+            busy = false
+            message = result.error?.localizedDescription ?? "未收到有效照片"
+            return
+        }
+        var staged: Moment?
+        // Publish the original and its sidecars before any slow Vision or CI operation.
+        do {
+            let packet = try PhotoPacket(image: original, original: original,
+                recipe: PropertyListEncoder().encode(Recipe()), date: shotDate,
+                latitude: shotLocation?.coordinate.latitude, longitude: shotLocation?.coordinate.longitude,
+                raw: result.raw, motion: result.motion)
+            staged = try await MediaStore.shared.create(packet)
+        } catch {
+            // A full disk still allows a retry or a direct PhotoKit export from memory.
+            message = "原片暂未写入，请留意设备空间"
+        }
+        let resolved = await Task.detached(priority: .userInitiated) {
+            result.process(plan, original: original)
+        }.value
+        var motion = result.motion
+        if let existing = staged, let file = existing.motion {
+            motion = MediaStore.shared.file(existing, file)
+            if let temp = result.motion { try? FileManager.default.removeItem(at: temp) }
+        } else if let existing = staged {
+            do {
+                staged = try await MediaStore.shared.finishCapture(existing, image: resolved.image,
+                    recipe: PropertyListEncoder().encode(resolved.recipe), fusion: resolved.fusion)
+            } catch {
+                message = "无法写入成片，已保留原片 · " + error.localizedDescription
+                remaining = 0
+                receive(original, original: original, recipe: Recipe(), raw: result.raw, archived: existing)
                 return
             }
-            self.message = movie == nil ? "实况视频不可用，已保留照片" : "实况照片已拍摄"
-            self.receive(still, original: still, recipe: Recipe(), motion: movie)
         }
+        let series = result.error == nil && resolved.notice.isEmpty ? remaining : 0
+        remaining = 0
+        message = resolved.notice
+        receive(resolved.image, original: original, recipe: resolved.recipe, fusion: resolved.fusion,
+                raw: result.raw, motion: motion, series: series, archived: staged)
     }
     func discard() {
         guard !busy else { return }
@@ -1007,31 +1040,54 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             } catch { message = error.localizedDescription }
         }
     }
-    func flip() {
+    func flip() { replaceLens(position: front ? .back : .front, id: nil) }
+    func chooseLens(_ lens: CaptureLens) {
+        guard lens.id != activeDevice?.uniqueID else { return }
+        replaceLens(position: front ? .front : .back, id: lens.id)
+    }
+    private func replaceLens(position: AVCaptureDevice.Position, id: String?) {
         guard ready, !busy, !switching, !recording else { message = "相机正在准备或处理，请稍后重试"; return }
         switching = true
         setTorch(false)
-        let next: AVCaptureDevice.Position = front ? .back : .front
+        lockRequest = nil; locked = false
         queue.async {
             defer { DispatchQueue.main.async { self.switching = false } }
             guard let old = self.input,
-                  let d = AVCaptureDevice.DiscoverySession(deviceTypes: next == .back ? [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera] : [.builtInWideAngleCamera, .builtInUltraWideCamera], mediaType: .video, position: next).devices.first,
-                  let new = try? AVCaptureDeviceInput(device: d) else { DispatchQueue.main.async { self.message = "目标镜头不可用" }; return }
-            self.session.beginConfiguration()
-            self.session.removeInput(old)
-            guard self.session.canAddInput(new) else {
-                if self.session.canAddInput(old) { self.session.addInput(old) } else { self.input = nil }
-                self.session.commitConfiguration()
-                DispatchQueue.main.async { self.message = "镜头切换失败" }
+                  let d = CaptureLens.devices(position).first(where: { id == nil || $0.uniqueID == id }),
+                  let new = try? AVCaptureDeviceInput(device: d) else {
+                DispatchQueue.main.async { self.message = "目标镜头不可用" }
                 return
             }
-            self.session.addInput(new); self.input = new
+            let preset = self.session.sessionPreset
+            self.session.beginConfiguration()
+            if self.output.isLivePhotoCaptureEnabled { self.output.isLivePhotoCaptureEnabled = false }
+            self.session.removeInput(old)
+            if self.session.canAddInput(new) { self.session.addInput(new) }
+            guard self.session.inputs.contains(new), self.session.canSetSessionPreset(preset) else {
+                if self.session.inputs.contains(new) { self.session.removeInput(new) }
+                if self.session.canAddInput(old) { self.session.addInput(old) } else { self.input = nil }
+                if self.session.canSetSessionPreset(preset) { self.session.sessionPreset = preset }
+                self.configurePreviewConnection()
+                self.session.commitConfiguration()
+                self.refreshLiveSupport()
+                DispatchQueue.main.async {
+                    self.message = "当前分辨率下无法切换到此镜头"
+                    if !self.session.inputs.contains(old) { self.ready = false }
+                }
+                return
+            }
+            self.session.sessionPreset = preset
+            self.input = new
             self.configurePreviewConnection()
             self.session.commitConfiguration()
             self.refreshLiveSupport(); self.refreshVideoPresets(); self.configureZoom(d); self.configurePro(d)
-            DispatchQueue.main.async { self.front = next == .front; self.flash = false; self.locked = false; self.activeDevice = d }
+            DispatchQueue.main.async {
+                self.front = position == .front; self.flash = false; self.activeDevice = d
+                self.lookSample = nil; self.filteredFrame = nil
+            }
         }
     }
+    private var lockRequest: UUID?
     @Published var locked = false
     @Published var marker: CGPoint?
     private var markerID = UUID()
@@ -1044,12 +1100,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     func resetPro() {
-        locked = false
+        lockRequest = nil; locked = false
         manualExposure = false; manualWhiteBalance = false
         autoFocus(); applyWhiteBalance(); applyExposure(); applyBias(0)
     }
     func lockAt(_ point: CGPoint) {
         guard !manualExposure, stack == .single else { message = "请先切换至标准自动曝光"; return }
+        let ticket = UUID()
+        lockRequest = ticket; locked = false
         adjustDevice { d in
             guard d.isFocusModeSupported(.autoFocus), d.isExposureModeSupported(.autoExpose),
                   d.isFocusPointOfInterestSupported, d.isExposurePointOfInterestSupported else {
@@ -1061,11 +1119,26 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             d.exposurePointOfInterest = point
             d.focusMode = .autoFocus
             d.exposureMode = .autoExpose
-            DispatchQueue.main.async { self.locked = true; Feedback.selection() }
+            self.checkLock(d, id: ticket, attempts: 20)
+        }
+    }
+    private func checkLock(_ device: AVCaptureDevice, id: UUID, attempts: Int) {
+        queue.asyncAfter(deadline: .now() + 0.12) {
+            guard self.input?.device === device, self.wantsRunning else { return }
+            let done = !device.isAdjustingFocus && !device.isAdjustingExposure &&
+                device.focusMode == .locked && device.exposureMode == .locked
+            DispatchQueue.main.async {
+                guard self.lockRequest == id else { return }
+                if done {
+                    self.locked = true; self.manualFocus = true; Feedback.selection()
+                } else if attempts > 1 {
+                    self.checkLock(device, id: id, attempts: attempts - 1)
+                } else { self.message = "对焦或曝光未锁定，请重试" }
+            }
         }
     }
     func focusAt(_ point: CGPoint) {
-        locked = false
+        lockRequest = nil; locked = false
         let manual = manualExposure
         adjustDevice { d in
             if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }

@@ -57,6 +57,21 @@ import Foundation
         assert(index.items.count == 2 && index.items.contains(first) && index.items.contains(movie))
         do { _ = try await reopened.data(movie, resource: "../other"); fatalError("Read outside resource list") }
         catch MediaStore.Problem.unreadable {}
+        let staged = try await reopened.create(PhotoPacket(image: original, original: original, recipe: recipe,
+            date: Date(), raw: Data([29])))
+        let interruptedShot = try await store.packet(staged)
+        assert(interruptedShot.image == original && interruptedShot.raw == Data([29]))
+        let final = try await store.finishCapture(staged, image: altered, recipe: altered, fusion: Data([61]))
+        let stack = try await reopened.packet(final)
+        assert(stack.original == original && stack.raw == Data([29]) && stack.fusion == Data([61]))
+        assert(stack.image == altered && stack.recipe == altered && final.history.count == 1)
+        do { _ = try await store.finishCapture(staged, image: altered, recipe: recipe, fusion: nil)
+            fatalError("duplicate callback replaced completed capture") } catch MediaStore.Problem.changed {}
+        try await reopened.delete(final)
+        let onlyRaw = try await store.create(PhotoPacket(image: original, original: original, recipe: recipe,
+            date: Date(), raw: original))
+        assert(onlyRaw.raw == onlyRaw.original && onlyRaw.original.hasSuffix(".dng"))
+        try await reopened.delete(onlyRaw)
         let broken = reopened.directory(UUID())
         try fm.createDirectory(at: broken, withIntermediateDirectories: true)
         try Data([0xff]).write(to: broken.appendingPathComponent("record.plist"))

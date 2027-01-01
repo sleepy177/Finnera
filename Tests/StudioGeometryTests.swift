@@ -9,6 +9,9 @@ import CoreGraphics
             inside.minX >= outside.minX - epsilon && inside.minY >= outside.minY - epsilon &&
             inside.maxX <= outside.maxX + epsilon && inside.maxY <= outside.maxY + epsilon
         }
+        let sensor = ZoomScale(minimum: 1, maximum: 14, multiplier: 0.5, switches: [2, 8], native: [2, 4, 20])
+        assert(sensor.stops == [0.5, 1, 2, 4])
+        assert(!sensor.isBoundary(2) && sensor.isSensorCrop(2) && !sensor.isSensorCrop(7))
         let panels: [CameraLayout.Panel?] = [nil, .styles, .color, .manual, .dial]
         var count = 0
         for screen in [(320, 488), (375, 559), (375, 724), (393, 759), (430, 840), (440, 860),

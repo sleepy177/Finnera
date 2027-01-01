@@ -55,7 +55,7 @@ enum MediaExport {
                 let options = PHAssetResourceCreationOptions()
                 options.originalFilename = "Finnera.dng"
                 request.addResource(with: .photo, data: raw, options: options)
-                request.addResource(with: .alternatePhoto, data: data, options: nil)
+                if raw != data { request.addResource(with: .alternatePhoto, data: data, options: nil) }
             } else {
                 request.addResource(with: .photo, data: data, options: nil)
                 if let motion = packet.motion { request.addResource(with: .pairedVideo, fileURL: motion, options: nil) }

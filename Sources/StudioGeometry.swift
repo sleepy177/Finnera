@@ -74,17 +74,24 @@ struct ZoomScale {
     let upper: CGFloat
     let stops: [CGFloat]
     let lensBoundaries: [CGFloat]
+    let sensorCrops: [CGFloat]
 
-    init(minimum: CGFloat, maximum: CGFloat, multiplier: CGFloat, switches: [CGFloat]) {
+    init(minimum: CGFloat, maximum: CGFloat, multiplier: CGFloat, switches: [CGFloat], native: [CGFloat] = []) {
         let scale = multiplier.isFinite && multiplier > 0 ? multiplier : 1
         let low = max(0.01, minimum * scale), high = max(low, maximum * scale)
         let bounds = [low] + switches.map { $0 * scale }.filter { $0.isFinite && $0 >= low && $0 <= high }
         lower = low; upper = high
         lensBoundaries = Array(Set(bounds)).sorted()
-        stops = Array(Set(bounds + [CGFloat(1), 2].filter { (low...high).contains($0) })).sorted()
+        let crops = native.map { $0 * scale }.filter { $0.isFinite && $0 > low && $0 <= high }
+        sensorCrops = Array(Set(crops)).sorted()
+        let common = [CGFloat(1), 2].filter { (low...high).contains($0) }
+        stops = Array(Set(bounds + crops + common)).sorted()
     }
     func isBoundary(_ value: CGFloat) -> Bool {
         lensBoundaries.contains { abs(log(max(0.01, value) / $0)) < 0.008 }
+    }
+    func isSensorCrop(_ value: CGFloat) -> Bool {
+        sensorCrops.contains { abs(log(max(0.01, value) / $0)) < 0.008 }
     }
     func bounded(_ value: CGFloat) -> CGFloat {
         value.isFinite ? min(upper, max(lower, value)) : lower

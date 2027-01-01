@@ -128,7 +128,8 @@ actor MediaStore {
         guard !fm.fileExists(atPath: folder.path) else { throw Problem.changed }
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
-            let original = try install(packet.original, name: "Original", in: id)
+            let singleRAW = packet.raw != nil && packet.raw == packet.original
+            let original = singleRAW ? "Capture.dng" : try install(packet.original, name: "Original", in: id)
             let current = packet.image == packet.original ? original : try install(packet.image, name: "Developed", in: id)
             var item = Moment(id: id, date: packet.date, kind: packet.motion == nil ? .photo : .live,
                               origin: packet.origin, name: packet.name, original: original, current: current)
@@ -169,6 +170,34 @@ actor MediaStore {
                                fusion: item.fusion.map { try data(item, resource: $0) },
                                raw: item.raw.map { try data(item, resource: $0) },
                                motion: item.motion.map { file(item, $0) }, parent: item.parent, name: item.name)
+    }
+    /// A single-frame archive has already been published before expensive fusion and processing.
+    /// If this step fails or the process is terminated, that earlier packet remains readable.
+    func finishCapture(_ item: Moment, image: Data, recipe: Data, fusion: Data?) throws -> Moment {
+        var next = try checked(item)
+        guard item.pending && item.kind == .photo && item.history.count == 1 && item.current == item.original else {
+            throw Problem.changed
+        }
+        let token = UUID().uuidString
+        var writes = [String]()
+        do {
+            let raw = try data(item, resource: item.original)
+            if let fusion {
+                let name = try install(fusion, name: "Fusion-" + token, in: item.id)
+                writes.append(name); next.fusion = name
+            }
+            if image != raw {
+                let name = try install(image, name: "Developed-" + token, in: item.id)
+                writes.append(name); next.current = name
+            }
+            next.history = [.init(recipe: recipe)]
+            next.revision = UUID()
+            try commit(next)
+            return next
+        } catch {
+            for name in writes { try? fm.removeItem(at: file(item, name)) }
+            throw error
+        }
     }
     /// Optimistic revision checks prevent stale editors in another window from overwriting new work.
     func edit(_ item: Moment, image: Data, recipe: Data) throws -> Moment {

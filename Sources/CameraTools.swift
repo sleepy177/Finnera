@@ -147,7 +147,10 @@ struct ZoomRuler: View {
             VStack(spacing: 0) {
                 HStack(spacing: 6) {
                     Text(String(format: "%.2f×", Double(camera.zoom))).studioReadout()
-                    Text(model.isBoundary(camera.zoom) ? "镜头节点" : "数码裁切")
+                    if camera.baseFocal > 0 {
+                        Text(String(format: "≈%.0f mm", Double(camera.baseFocal * camera.zoom))).studioReadout()
+                    }
+                    Text(model.isBoundary(camera.zoom) ? "镜头节点" : model.isSensorCrop(camera.zoom) ? "传感器裁切" : "数码裁切")
                         .font(.caption2).foregroundStyle(.secondary)
                 }.lineLimit(1).minimumScaleFactor(0.75)
                 scale.frame(height: 40)

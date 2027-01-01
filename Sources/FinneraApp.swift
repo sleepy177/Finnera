@@ -115,7 +115,7 @@ struct CameraScreen: View {
             if !dual && !dualChanging && scenePhase == .active && camera.ready && !camera.busy && !camera.switching && !camera.unsaved { takePhoto() }
         }
     }
-    private func takePhoto() { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: effectiveRatio, series: burst && !camera.liveEnabled && camera.stack == .single ? 3 : 0) }
+    private func takePhoto() { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: effectiveRatio, series: burst && !camera.liveEnabled && !camera.encoding.includesRAW && camera.stack == .single ? 3 : 0) }
     @State private var confirmDiscard = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -470,13 +470,46 @@ struct CameraScreen: View {
         if let view = dualCapture.view { view.stop(completion: resume) }
         else { resume() }
     }
+    @ViewBuilder private var stillOptions: some View {
+        if camera.lenses.count > 1 {
+            Menu("镜头") {
+                ForEach(camera.lenses) { lens in
+                    Button { cancelCountdown(); camera.chooseLens(lens) } label: {
+                        if camera.activeDevice?.uniqueID == lens.id {
+                            Label(LocalizedStringKey(lens.name), systemImage: "checkmark")
+                        } else { Text(LocalizedStringKey(lens.name)) }
+                    }
+                }
+            }
+        }
+        if !camera.formats.isEmpty {
+            Menu("照片格式") {
+                ForEach(camera.formats, id: \.self) { item in
+                    Button {
+                        cancelCountdown()
+                        if item.includesRAW {
+                            burst = false; camera.liveEnabled = false; camera.flash = false; camera.stack = .single
+                        }
+                        camera.encoding = item
+                    } label: {
+                        if camera.encoding == item { Label(item.rawValue, systemImage: "checkmark") }
+                        else { Text(item.rawValue) }
+                    }
+                }
+            }
+        }
+        if let mp = camera.maxPhotoMP, !camera.liveEnabled && !burst && camera.stack == .single && camera.encoding != .bayer {
+            Toggle("高分辨率 · 上限 \(mp) MP", isOn: $camera.largestPhoto)
+        }
+    }
     private var shootingMenu: some View {
                     Menu {
                         if !videoMode && !dual {
-                            if !camera.liveEnabled && camera.stack == .single {
+                            stillOptions
+                            if !camera.liveEnabled && !camera.encoding.includesRAW && camera.stack == .single {
                                 Toggle("三张连拍并存入相册", isOn: $burst)
                             }
-                            if camera.canBracket && !camera.liveEnabled {
+                            if camera.canBracket && !camera.liveEnabled && !camera.encoding.includesRAW {
                                 Picker("多帧拍摄", selection: $camera.stack) {
                                     ForEach(CaptureStack.allCases, id: \.self) { mode in Text(LocalizedStringKey(mode.rawValue)).tag(mode) }
                                 }
@@ -553,12 +586,12 @@ struct CameraScreen: View {
             } else if videoMode && camera.activeDevice?.hasTorch == true {
                 Button { camera.setTorch(!camera.torch) } label: { toolIcon(camera.torch ? "flashlight.on.fill" : "flashlight.off.fill") }
                     .modifier(CameraTool(selected: camera.torch)).accessibilityLabel("补光灯")
-            } else if !videoMode && camera.flashAvailable && camera.stack == .single {
+            } else if !videoMode && camera.flashAvailable && camera.stack == .single && !camera.encoding.includesRAW {
                 Button { camera.flash.toggle() } label: { toolIcon(camera.flash ? "bolt.fill" : "bolt.slash") }
                     .modifier(CameraTool(selected: camera.flash)).accessibilityLabel("闪光灯")
             }
             Spacer(minLength: 0)
-            if camera.liveAvailable && !dual && !videoMode {
+            if camera.liveAvailable && !dual && !videoMode && !camera.encoding.includesRAW {
                 Button {
                     camera.liveEnabled.toggle()
                     if camera.liveEnabled {
@@ -715,6 +748,9 @@ struct CameraScreen: View {
                         Button { camera.stack = .single } label: {
                             Text(camera.stack.rawValue + " ×3").studioReadout().frame(minHeight: 44)
                         }.modifier(CameraButton()).disabled(camera.busy)
+                    } else if camera.encoding.includesRAW {
+                        Text(camera.encoding.rawValue).studioReadout().padding(.horizontal, 10).padding(.vertical, 5)
+                            .modifier(FloatingSurface()).allowsHitTesting(false)
                     } else if burst {
                         Button("连拍 ×3 · 自动保存") { burst = false }.modifier(CameraButton()).disabled(camera.busy)
                     }
