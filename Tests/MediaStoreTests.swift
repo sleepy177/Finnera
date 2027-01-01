@@ -42,7 +42,12 @@ import Foundation
         let interrupted = location.appendingPathComponent("Recording-Dual-abcd.mov")
         try Data([2, 3]).write(to: interrupted)
         let pending = try await reopened.pendingMovies()
-        assert(pending == [interrupted])
+        // Foundation may return a relative file URL or resolve the macOS /var symlink.
+        assert(pending.count == 1, "Unexpected pending files: \(pending.map(\.lastPathComponent))")
+        assert(pending[0].resolvingSymlinksInPath().standardizedFileURL.path ==
+               interrupted.resolvingSymlinksInPath().standardizedFileURL.path)
+        let bytes = try Data(contentsOf: pending[0])
+        assert(bytes == Data([2, 3]))
         let movie = try await reopened.importMovie(interrupted, date: Date(), origin: .dual, systemID: nil)
         assert(movie.kind == .video && !movie.pending && fm.fileExists(atPath: interrupted.path))
         let archiveCopy = try await reopened.data(movie, resource: movie.current)

@@ -4,6 +4,7 @@ import CoreImage
 
 final class DualCaptureBridge: ObservableObject {
     weak var view: DualPreviewView?
+    @Published var lookSample: LookSample?
     @Published var paused = false
     @Published var elapsed = 0
     @Published var ready = false
@@ -23,6 +24,11 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     private var primary = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var grade = Recipe()
     private var lastDraw: CFTimeInterval = 0
+    private var sampleRequested = false
+    func samplePalette() {
+        bridge?.lookSample = nil
+        work.async { self.sampleRequested = true }
+    }
     private let delivery = DispatchSemaphore(value: 1)
     private let gradedLayer = CALayer()
     private var latestGrade = Recipe()
@@ -53,7 +59,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         return scaled.transformed(by: CGAffineTransform(translationX: rect.midX - scaled.extent.midX, y: rect.midY - scaled.extent.midY)).cropped(to: rect)
     }
-    private func composite(size: CGSize) -> CIImage? {
+    private func composite(size: CGSize, baseOnly: Bool = false) -> CIImage? {
         guard let rear = rearFrame, let front = frontFrame, abs(rearTime - frontTime) < 0.35 else { return nil }
         let bounds = CGRect(origin: .zero, size: size)
         let inset = CGRect(x: composition.minX * size.width, y: (1 - composition.maxY) * size.height, width: composition.width * size.width, height: composition.height * size.height)
@@ -61,6 +67,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
                           width: primary.width * size.width, height: primary.height * size.height)
         let combined = fit(frontMain ? rear : front, into: inset)
             .composited(over: fit(frontMain ? front : rear, into: main)).cropped(to: bounds)
+        if baseOnly { return combined }
         return grade.look.process(combined, strength: grade.strength, tone: grade.tone, chroma: grade.chroma)
     }
     private func outputSize() -> CGSize {
@@ -137,6 +144,12 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
             }
         }
         guard output === rearOutput else { return }
+        if sampleRequested, let tile = composite(size: CGSize(width: 180, height: 180 / canvasAspect), baseOnly: true) {
+            sampleRequested = false
+            if let bitmap = ci.createCGImage(tile, from: tile.extent) {
+                DispatchQueue.main.async { self.bridge?.lookSample = LookSample(image: bitmap) }
+            }
+        }
         let settings = grade
         if settings != Recipe(), now - lastDraw > 1.0 / 20, delivery.wait(timeout: .now()) == .success {
             lastDraw = now

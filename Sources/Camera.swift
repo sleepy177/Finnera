@@ -107,9 +107,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let available = choices.filter { session.canSetSessionPreset($0.1) }.map { $0.0 }
         DispatchQueue.main.async { self.videoPresets = available; if !available.contains(self.videoQuality) { self.videoQuality = available.last ?? "1080p" } }
     }
-    func setVideoMode(_ enabled: Bool, quality: String) {
+    func setVideoMode(_ enabled: Bool, quality: String, completion: ((Bool) -> Void)? = nil) {
+        guard !recording, !busy, !switching else { completion?(false); return }
+        switching = true
         queue.async {
-            guard !self.movieOutput.isRecording else { return }
+            var didSetMode = false
+            defer {
+                let success = didSetMode
+                DispatchQueue.main.async { self.switching = false; completion?(success) }
+            }
+            guard !self.movieOutput.isRecording, self.input != nil else { return }
             let preset: AVCaptureSession.Preset = !enabled ? .photo : quality == "4K" ? .hd4K3840x2160 : quality == "720p" ? .hd1280x720 : .hd1920x1080
             guard self.session.canSetSessionPreset(preset) else { DispatchQueue.main.async { self.message = "当前镜头不支持所选分辨率" }; return }
             self.session.beginConfiguration()
@@ -120,6 +127,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 if enabled { self.videoOutput.deliversPreviewSizedOutputBuffers = false }
             }
             self.session.commitConfiguration()
+            didSetMode = self.session.sessionPreset == preset
             self.refreshLiveSupport()
             if enabled { DispatchQueue.main.async { self.videoQuality = quality } }
             if let c = self.videoOutput.connection(with: .video) ?? self.movieOutput.connection(with: .video), c.isVideoStabilizationSupported {
@@ -291,6 +299,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         subjectFrame = nil
         previewQueue.async { self.subjectActive = enabled; self.streamGeneration = generation }
     }
+    @Published private(set) var lookSample: LookSample?
+    private var sampleRequested = false
+    func samplePalette() {
+        lookSample = nil
+        previewQueue.async { self.sampleRequested = true }
+    }
     private var previewPortrait = PortraitSettings()
     private var revision = 0
     private var activeRevision = 0
@@ -334,6 +348,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let raw = CIImage(cvPixelBuffer: buffer)
+        if sampleRequested {
+            sampleRequested = false
+            let scale = min(1, 220 / max(raw.extent.width, raw.extent.height))
+            let tile = raw.transformed(by: .init(scaleX: scale, y: scale))
+            if let sample = previewContext.createCGImage(tile, from: tile.extent) {
+                DispatchQueue.main.async { self.lookSample = LookSample(image: sample) }
+            }
+        }
         var recorded: CIImage?
         if let recorder, !recorder.paused {
             let image = previewLook.process(portraitRenderer.render(raw, settings: previewPortrait, live: true), strength: previewStrength, tone: previewTone, chroma: previewChroma)
@@ -583,7 +605,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var temperature: Float = 6500
     @Published var tint: Float = 0
     func applyWhiteBalance() {
-        let manual = manualWhiteBalance, t = temperature, tint = tint
+        let manual = manualWhiteBalance, t = min(10000, max(2500, temperature)), tint = min(100, max(-100, tint))
         adjustDevice { d in
             if manual && d.isWhiteBalanceModeSupported(.locked) {
                 let raw = d.deviceWhiteBalanceGains(for: AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: t, tint: tint))
@@ -606,6 +628,35 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var focusSupported = false
     @Published var focus: Float = 0.5
     @Published var manualExposure = false
+    @Published private(set) var manualFocus = false
+    private var meterGeneration = 0
+    // This readback runs only while a manual panel is visible. No polling on the viewfinder.
+    func readMeter() {
+        guard ready, !switching, !busy else { return }
+        let generation = meterGeneration
+        queue.async {
+            guard let device = self.input?.device else { return }
+            let iso = device.iso, time = device.exposureDuration.seconds, position = device.lensPosition
+            let ev = device.exposureTargetBias
+            let gains = device.deviceWhiteBalanceGains
+            let white = device.temperatureAndTintValues(for: gains)
+            let manual = device.exposureMode == .custom
+            let focusLocked = device.focusMode == .locked
+            let wbLocked = device.whiteBalanceMode == .locked
+            DispatchQueue.main.async {
+                guard generation == self.meterGeneration, self.activeDevice === device else { return }
+                if iso.isFinite && iso > 0 { self.iso = iso }
+                if time.isFinite && time > 0 { self.shutter = time }
+                if position.isFinite { self.focus = position }
+                if ev.isFinite { self.exposureBias = ev }
+                if white.temperature.isFinite { self.temperature = min(10000, max(2500, white.temperature)) }
+                if white.tint.isFinite { self.tint = min(100, max(-100, white.tint)) }
+                self.manualExposure = manual
+                self.manualWhiteBalance = wbLocked
+                self.manualFocus = focusLocked
+            }
+        }
+    }
     private func configurePro(_ d: AVCaptureDevice) {
         readFrameRates(d)
         DispatchQueue.main.async {
@@ -621,10 +672,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.manualWhiteBalance = d.whiteBalanceMode == .locked
             self.manualExposure = d.exposureMode == .custom
             self.exposureBias = d.exposureTargetBias
-            self.focus = d.lensPosition
+            self.focus = d.lensPosition; self.manualFocus = d.focusMode == .locked
         }
     }
     func adjustDevice(_ change: @escaping (AVCaptureDevice) -> Void) {
+        meterGeneration &+= 1
         queue.async {
             guard let d = self.input?.device else { return }
             do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; change(d) }
@@ -632,7 +684,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     func applyBias(_ value: Float) {
-        exposureBias = value
+        guard value.isFinite else { return }
+        exposureBias = min(maxBias, max(minBias, value))
         adjustDevice { d in d.setExposureTargetBias(min(max(value, d.minExposureTargetBias), d.maxExposureTargetBias), completionHandler: nil) }
     }
     func applyExposure() {
@@ -647,12 +700,21 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     func applyFocus(_ value: Float) {
+        guard value.isFinite else { return }
+        let value = min(1, max(0, value))
         focus = value
+        manualFocus = true
+        locked = false
         adjustDevice { d in
             if d.isLockingFocusWithCustomLensPositionSupported { d.setFocusModeLocked(lensPosition: value, completionHandler: nil) }
         }
     }
-    func autoFocus() { adjustDevice { d in if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus } } }
+    func autoFocus() {
+        manualFocus = false
+        adjustDevice { d in
+            if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus }
+        }
+    }
     @Published var ready = false
     private var wantsRunning = false
     private var lifecycleObservers: [NSObjectProtocol] = []
