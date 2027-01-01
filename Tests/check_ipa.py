@@ -18,7 +18,13 @@ with zipfile.ZipFile(path) as archive:
     for key in ('Camera', 'Microphone', 'PhotoLibrary', 'PhotoLibraryAdd', 'LocationWhenInUse'):
         assert info['NS' + key + 'UsageDescription']
     icon = read('AppIcon60x60@2x.png')
-    assert struct.unpack('>II', icon[16:24]) == (120, 120)
+    # Apple PNGs can start with a CgBI chunk before IHDR.
+    assert icon.startswith(b'\x89PNG\r\n\x1a\n')
+    offset = 8
+    while icon[offset+4:offset+8] == b'CgBI':
+        offset += 12 + struct.unpack_from('>I', icon, offset)[0]
+    assert icon[offset+4:offset+8] == b'IHDR'
+    assert struct.unpack_from('>II', icon, offset+8) == (120, 120)
     assert len(read('Assets.car')) > 1024
     binary = read(info['CFBundleExecutable'])
     assert struct.unpack_from('<II', binary) == (0xfeedfacf, 0x0100000c)
