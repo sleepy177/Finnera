@@ -96,7 +96,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var audioInput: AVCaptureDeviceInput?
     func toggleRecording() {
         guard ready, !busy, !switching, movieAvailable else { return }
-        if recording { queue.async { if self.movieOutput.isRecording { self.movieOutput.stopRecording() } }; return }
+        if recording { busy = true; queue.async { if self.movieOutput.isRecording { self.movieOutput.stopRecording() } }; return }
         guard pendingMovie == nil else { message = "请先保存上一段录像"; return }
         busy = true
         AVCaptureDevice.requestAccess(for: .audio) { allowed in
@@ -110,7 +110,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 guard let connection = self.movieOutput.connection(with: .video), connection.isActive else { DispatchQueue.main.async { self.busy = false; self.message = "录像连接不可用" }; return }
                 if #available(iOS 17.0, *), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
                 else if connection.isVideoOrientationSupported { connection.videoOrientation = .portrait }
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+                let url = Self.movieDraftURL
+                do { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) } catch { DispatchQueue.main.async { self.busy = false; self.message = error.localizedDescription }; return }
+                guard !FileManager.default.fileExists(atPath: url.path) else { DispatchQueue.main.async { self.pendingMovie = url; self.busy = false; self.message = "请先处理上一段录像" }; return }
                 self.movieOutput.startRecording(to: url, recordingDelegate: self)
             }
         }
@@ -128,7 +130,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else { DispatchQueue.main.async { self.busy = false; self.message = "请允许添加照片" }; return }
             PHPhotoLibrary.shared().performChanges { PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: url, options: nil) } completionHandler: { success, error in
-                DispatchQueue.main.async { self.busy = false; if success { self.pendingMovie = nil; try? FileManager.default.removeItem(at: url); self.message = "录像已保存" } else { self.message = error?.localizedDescription ?? "录像保存失败" } }
+                DispatchQueue.main.async { self.busy = false; if success { do { try FileManager.default.removeItem(at: url); self.pendingMovie = nil; self.message = "录像已保存" } catch { self.message = "录像已保存，但草稿清理失败" } } else { self.message = error?.localizedDescription ?? "录像保存失败" } }
             }
         }
     }
@@ -159,6 +161,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         return bins.map { $0 / peak }
     }
     func updateLiveLook(_ look: Look, strength: Double, tone: Double, chroma: Double) {
+        filteredFrame = nil
         previewQueue.async { self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -189,9 +192,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var tone: Double = 0
     private var chroma: Double = 0
     private var captureRatio: CGFloat?
+    private static var movieDraftURL: URL { draftURL.deletingLastPathComponent().appendingPathComponent("FinneraMovie.mov") }
     private static var draftURL: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("FinneraDraft.plist") }
     override init() {
         super.init()
+        if FileManager.default.fileExists(atPath: Self.movieDraftURL.path) { pendingMovie = Self.movieDraftURL }
         if let data = try? Data(contentsOf: Self.draftURL), let draft = try? PropertyListDecoder().decode([String: Data].self, from: data), let image = draft["photo"] {
             photo = image; original = draft["original"]; unsaved = true
         }
@@ -346,7 +351,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 guard let self = self, self.wantsRunning else { return }
                 if !self.session.isRunning { self.session.startRunning() }
                 let running = self.session.isRunning
-                DispatchQueue.main.async { self.ready = running; if running { self.message = "" } }
+                DispatchQueue.main.async { self.ready = running; if running && self.message == "相机会话暂时中断" { self.message = "" } }
             }
         })
         lifecycleObservers.append(center.addObserver(forName: .AVCaptureSessionRuntimeError, object: session, queue: nil) { [weak self] note in
@@ -395,7 +400,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
     }
-    func stop(completion: (() -> Void)? = nil) { ready = false; queue.async { self.wantsRunning = false; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
+    func stop(completion: (() -> Void)? = nil) { ready = false; queue.async { self.wantsRunning = false; if self.movieOutput.isRecording { self.movieOutput.stopRecording() }; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) {
         guard ready, !busy, !switching, !recording else { return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
@@ -438,12 +443,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             defer { DispatchQueue.main.async { self.switching = false } }
             guard let old = self.input,
                   let d = AVCaptureDevice.DiscoverySession(deviceTypes: next == .back ? [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera] : [.builtInWideAngleCamera, .builtInUltraWideCamera], mediaType: .video, position: next).devices.first,
-                  let new = try? AVCaptureDeviceInput(device: d) else { return }
+                  let new = try? AVCaptureDeviceInput(device: d) else { DispatchQueue.main.async { self.message = "目标镜头不可用" }; return }
             self.session.beginConfiguration()
             self.session.removeInput(old)
             guard self.session.canAddInput(new) else {
-                if self.session.canAddInput(old) { self.session.addInput(old) }
+                if self.session.canAddInput(old) { self.session.addInput(old) } else { self.input = nil }
                 self.session.commitConfiguration()
+                DispatchQueue.main.async { self.message = "镜头切换失败" }
                 return
             }
             self.session.addInput(new); self.input = new
@@ -674,7 +680,7 @@ struct CameraScreen: View {
     @State private var grid = false
     @State private var showHistogram = false
     @State private var selectedRatio: CGFloat? = nil
-    private var effectiveRatio: CGFloat? { selectedRatio ?? (bodyStyle == .modern ? nil : bodyStyle.ratio) }
+    private var effectiveRatio: CGFloat? { videoMode ? nil : (selectedRatio ?? (bodyStyle == .modern ? nil : bodyStyle.ratio)) }
     @AppStorage("finnera.onboarding.completed") private var tutorialDone = false
     @State private var showTutorial = false
     @State private var tutorialPage = 0
@@ -765,12 +771,12 @@ struct CameraScreen: View {
                     if pinchStart == nil { pinchStart = camera.zoom }
                     camera.setZoom((pinchStart ?? 1) * value, animated: false)
                 }.onEnded { _ in pinchStart = nil })
-            if !dual, (look != .natural || tone != 0 || chroma != 0), strength > 0, let frame = camera.filteredFrame {
+            if !dual, !videoMode, (look != .natural || tone != 0 || chroma != 0), strength > 0, let frame = camera.filteredFrame {
                 GeometryReader { geo in
                     Image(decorative: frame, scale: 1).resizable().scaledToFill().frame(width: geo.size.width, height: geo.size.height).clipped()
                 }.ignoresSafeArea().allowsHitTesting(false)
             }
-            if dual { DualPreview(onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
+            if dual { DualPreview(onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
             if let framingRatio = effectiveRatio, !dual {
                 GeometryReader { geo in
                     let ratio = geo.size.width > geo.size.height ? 1 / framingRatio : framingRatio
@@ -848,8 +854,8 @@ struct CameraScreen: View {
                         Button {
                             guard !dualChanging, !camera.busy, !camera.recording else { return }
                             dualChanging = true
-                            if dual { withAnimation(motion) { dual = false }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }
-                            else { withAnimation(motion) { showPro = false; showPalette = false; showDial = false }; camera.stop { withAnimation(motion) { dual = true }; dualChanging = false } }
+                            if dual { withAnimation(motion) { dual = false }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }
+                            else { withAnimation(motion) { showPro = false; showPalette = false; showDial = false }; camera.stop { guard scenePhase == .active, dualChanging else { return }; withAnimation(motion) { dual = true }; dualChanging = false } }
                         } label: { Image(systemName: dual ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle").foregroundColor(dual ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel(dual ? "关闭双摄预览" : "开启双摄预览").disabled(dualChanging)
                     }
                     if camera.photo != nil {
