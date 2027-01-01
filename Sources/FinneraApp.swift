@@ -75,6 +75,22 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private let movieOutput = AVCaptureMovieFileOutput()
     @Published private(set) var recording = false
     @Published private(set) var movieAvailable = false
+    @Published private(set) var videoPresets: [String] = []
+    @Published var videoQuality = "1080p"
+    private func refreshVideoPresets() {
+        let choices: [(String, AVCaptureSession.Preset)] = [("720p", .hd1280x720), ("1080p", .hd1920x1080), ("4K", .hd4K3840x2160)]
+        let available = choices.filter { session.canSetSessionPreset($0.1) }.map { $0.0 }
+        DispatchQueue.main.async { self.videoPresets = available; if !available.contains(self.videoQuality) { self.videoQuality = available.last ?? "1080p" } }
+    }
+    func setVideoMode(_ enabled: Bool, quality: String) {
+        queue.async {
+            guard !self.movieOutput.isRecording else { return }
+            let preset: AVCaptureSession.Preset = !enabled ? .photo : quality == "4K" ? .hd4K3840x2160 : quality == "720p" ? .hd1280x720 : .hd1920x1080
+            guard self.session.canSetSessionPreset(preset) else { DispatchQueue.main.async { self.message = "当前镜头不支持所选分辨率" }; return }
+            self.session.beginConfiguration(); self.session.sessionPreset = preset; self.session.commitConfiguration()
+            if let c = self.movieOutput.connection(with: .video), c.isVideoStabilizationSupported { c.preferredVideoStabilizationMode = .auto }
+        }
+    }
     @Published private(set) var pendingMovie: URL?
     private var audioInput: AVCaptureDeviceInput?
     func toggleRecording() {
@@ -367,6 +383,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     self.videoOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                     if self.session.canAddOutput(self.videoOutput) { self.session.addOutput(self.videoOutput); self.videoOutput.setSampleBufferDelegate(self, queue: self.previewQueue); self.configurePreviewConnection() }
                     if self.session.canAddOutput(self.movieOutput) { self.session.addOutput(self.movieOutput); DispatchQueue.main.async { self.movieAvailable = true } }
+                    self.refreshVideoPresets()
                     self.configureZoom(device)
                     self.configurePro(device)
                     DispatchQueue.main.async { self.activeDevice = device }
@@ -431,7 +448,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.session.addInput(new); self.input = new
             self.configurePreviewConnection()
             self.session.commitConfiguration()
-            self.configureZoom(d); self.configurePro(d)
+            self.refreshVideoPresets(); self.configureZoom(d); self.configurePro(d)
             DispatchQueue.main.async { self.front = next == .front; self.flash = false; self.manualExposure = false; self.activeDevice = d }
         }
     }
@@ -646,6 +663,7 @@ struct CameraScreen: View {
     @State private var dualChanging = false
     @State private var showPhoto = false
     @State private var videoMode = false
+    @State private var recordingStarted: Date?
     @State private var timerSeconds = 0
     @State private var countdown = 0
     @State private var countdownTask: Task<Void, Never>?
@@ -751,6 +769,12 @@ struct CameraScreen: View {
                     }.foregroundColor(bodyStyle.accent)
                 }.allowsHitTesting(false).transition(.opacity)
             }
+            if let start = recordingStarted, camera.recording {
+                VStack { TimelineView(.periodic(from: start, by: 1)) { context in
+                    let seconds = max(0, Int(context.date.timeIntervalSince(start)))
+                    Text(String(format: "%02d:%02d", seconds / 60, seconds % 60)).font(.system(.body, design: .monospaced).weight(.semibold)).padding(8).background(Color.red, in: Capsule())
+                }; Spacer() }.padding(.top, 64).allowsHitTesting(false)
+            }
             if countdown > 0 { Text("\(countdown)").font(.system(size: 84, weight: .semibold, design: .rounded)).foregroundColor(.white).shadow(radius: 8).allowsHitTesting(false) }
             if grid {
                 GeometryReader { geo in
@@ -771,7 +795,7 @@ struct CameraScreen: View {
                 ScrollView(.horizontal, showsIndicators: false) { HStack {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
-                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘").disabled(dual || dualChanging)
+                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘").disabled(dual || dualChanging || videoMode)
                     Button { timerSeconds = timerSeconds == 0 ? 3 : timerSeconds == 3 ? 10 : 0 } label: { Label(timerSeconds == 0 ? "关闭" : "\(timerSeconds)s", systemImage: "timer") }.modifier(CameraButton()).accessibilityLabel("定时拍摄").disabled(dual || dualChanging || countdown > 0)
                     Menu { 
                         Button("相机默认") { selectedRatio = nil }
@@ -779,9 +803,12 @@ struct CameraScreen: View {
                         Button("4:3") { selectedRatio = 3.0 / 4.0 }
                         Button("3:2") { selectedRatio = 2.0 / 3.0 }
                         Button("16:9") { selectedRatio = 9.0 / 16.0 }
-                    } label: { Image(systemName: "aspectratio").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄比例").disabled(dual || dualChanging)
+                    } label: { Image(systemName: "aspectratio").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄比例").disabled(dual || dualChanging || videoMode)
                     if camera.movieAvailable {
-                        Button { cancelCountdown(); videoMode.toggle(); if videoMode { look = .natural; tone = 0; chroma = 0 } } label: { Label(videoMode ? "录像" : "照片", systemImage: videoMode ? "video.fill" : "camera.fill") }.modifier(CameraButton()).disabled(camera.recording || camera.busy || dual || dualChanging)
+                        Button { cancelCountdown(); videoMode.toggle(); if videoMode { look = .natural; tone = 0; chroma = 0; showPalette = false }; camera.setVideoMode(videoMode, quality: camera.videoQuality) } label: { Label(videoMode ? "录像" : "照片", systemImage: videoMode ? "video.fill" : "camera.fill") }.modifier(CameraButton()).disabled(camera.recording || camera.busy || dual || dualChanging)
+                    }
+                    if videoMode && !camera.videoPresets.isEmpty {
+                        Menu { ForEach(camera.videoPresets, id: \.self) { quality in Button(quality) { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } } } label: { Text(camera.videoQuality).font(.caption.monospacedDigit()) }.modifier(CameraButton()).disabled(camera.recording || camera.busy)
                     }
                     if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
                     if camera.flashAvailable {
@@ -996,7 +1023,7 @@ struct CameraScreen: View {
                     else { withAnimation(motion) { tutorialPage += 1 } }
                 }.modifier(CameraButton())
             }.padding(24).preferredColorScheme(.dark)
-        }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
+        }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
             if phase == .background { cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
             else if phase == .active && tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() }
         }
