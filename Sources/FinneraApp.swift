@@ -118,6 +118,58 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
             } catch { DispatchQueue.main.async { self.message = error.localizedDescription } }
         }
     }
+    @Published var exposureBias: Float = 0
+    @Published var minBias: Float = 0
+    @Published var maxBias: Float = 0
+    @Published var iso: Float = 100
+    @Published var minISO: Float = 100
+    @Published var maxISO: Float = 100
+    @Published var shutter: Double = 1.0 / 60
+    @Published var minShutter: Double = 1.0 / 1000
+    @Published var maxShutter: Double = 1.0 / 30
+    @Published var manualSupported = false
+    @Published var focusSupported = false
+    @Published var focus: Float = 0.5
+    @Published var manualExposure = false
+    private func configurePro(_ d: AVCaptureDevice) {
+        DispatchQueue.main.async {
+            self.minBias = d.minExposureTargetBias; self.maxBias = d.maxExposureTargetBias
+            self.minISO = d.activeFormat.minISO; self.maxISO = d.activeFormat.maxISO
+            self.iso = d.iso
+            self.minShutter = CMTimeGetSeconds(d.activeFormat.minExposureDuration)
+            self.maxShutter = CMTimeGetSeconds(d.activeFormat.maxExposureDuration)
+            self.shutter = CMTimeGetSeconds(d.exposureDuration)
+            self.manualSupported = d.isExposureModeSupported(.custom)
+            self.focusSupported = d.isLockingFocusWithCustomLensPositionSupported
+        }
+    }
+    func adjustDevice(_ change: @escaping (AVCaptureDevice) -> Void) {
+        queue.async {
+            guard let d = self.input?.device else { return }
+            do { try d.lockForConfiguration(); defer { d.unlockForConfiguration() }; change(d) }
+            catch { DispatchQueue.main.async { self.message = error.localizedDescription } }
+        }
+    }
+    func applyBias(_ value: Float) {
+        exposureBias = value
+        adjustDevice { d in d.setExposureTargetBias(min(max(value, d.minExposureTargetBias), d.maxExposureTargetBias), completionHandler: nil) }
+    }
+    func applyExposure() {
+        let manual = manualExposure, i = iso, t = shutter
+        adjustDevice { d in
+            if manual && d.isExposureModeSupported(.custom) {
+                let duration = CMTime(seconds: min(max(t, CMTimeGetSeconds(d.activeFormat.minExposureDuration)), CMTimeGetSeconds(d.activeFormat.maxExposureDuration)), preferredTimescale: 1000000)
+                d.setExposureModeCustom(duration: duration, iso: min(max(i, d.activeFormat.minISO), d.activeFormat.maxISO), completionHandler: nil)
+            } else if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
+        }
+    }
+    func applyFocus(_ value: Float) {
+        focus = value
+        adjustDevice { d in
+            if d.isLockingFocusWithCustomLensPositionSupported { d.setFocusModeLocked(lensPosition: value, completionHandler: nil) }
+        }
+    }
+    func autoFocus() { adjustDevice { d in if d.isFocusModeSupported(.continuousAutoFocus) { d.focusMode = .continuousAutoFocus } } }
     @Published var ready = false
     @Published var busy = false
     @Published var message = ""
@@ -138,6 +190,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
                     self.session.addInput(input); self.input = input
                     self.session.addOutput(self.output)
                     self.configureZoom(device)
+                    self.configurePro(device)
                 }
                 self.session.startRunning()
                 DispatchQueue.main.async { self.ready = true }
@@ -227,6 +280,10 @@ struct CameraScreen: View {
     @State private var bodyStyle = CameraBody.modern
     @State private var showBodies = false
     @State private var grid = false
+    @AppStorage("finnera.onboarding.completed") private var tutorialDone = false
+    @State private var showTutorial = false
+    @State private var tutorialPage = 0
+    @State private var showPro = false
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -267,7 +324,7 @@ struct CameraScreen: View {
             VStack {
                 HStack {
                     Button { showBodies = true } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
-                    Button { grid.toggle() } label: { Image(systemName: "grid") }.modifier(CameraButton()).accessibilityLabel("构图网格")
+                    Button { showPro = true } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数")
                     Button { withAnimation(.spring()) { showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘")
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
@@ -370,6 +427,8 @@ struct CameraScreen: View {
             ScrollView {
                 VStack(spacing: 12) {
                     Text("相机收藏").font(.title2.bold()).padding()
+                    Toggle("构图网格", isOn: $grid)
+                    Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
                         Button {
                             withAnimation(.spring()) { bodyStyle = item; look = item.look }
@@ -385,7 +444,54 @@ struct CameraScreen: View {
                     }
                 }.padding(16).frame(maxWidth: 560)
             }.modifier(SoftCameraEdges())
-        }.preferredColorScheme(.dark).onAppear { camera.start() }.onDisappear { camera.stop() }
+        }.sheet(isPresented: $showPro) {
+            NavigationView {
+                Form {
+                    Section(header: Text("曝光")) {
+                        if camera.maxBias > camera.minBias && !camera.manualExposure {
+                            Text(String(format: "EV %+.1f", camera.exposureBias))
+                            Slider(value: Binding(get: { camera.exposureBias }, set: { camera.applyBias($0) }), in: camera.minBias...camera.maxBias)
+                        }
+                        if camera.manualSupported {
+                            Toggle("手动曝光", isOn: $camera.manualExposure).onChange(of: camera.manualExposure) { _ in camera.applyExposure() }
+                            if camera.manualExposure {
+                                Text("ISO \(Int(camera.iso))")
+                                if camera.maxISO > camera.minISO {
+                                    Slider(value: $camera.iso, in: camera.minISO...camera.maxISO).onChange(of: camera.iso) { _ in camera.applyExposure() }
+                                }
+                                Text(String(format: "快门 %.4f 秒", camera.shutter))
+                                if camera.maxShutter > camera.minShutter && camera.minShutter > 0 {
+                                    Slider(value: Binding(get: { log(max(camera.shutter, camera.minShutter)) }, set: { camera.shutter = exp($0); camera.applyExposure() }), in: log(camera.minShutter)...log(camera.maxShutter))
+                                }
+                            }
+                        }
+                    }
+                    if camera.focusSupported {
+                        Section(header: Text("对焦")) {
+                            Slider(value: Binding(get: { camera.focus }, set: { camera.applyFocus($0) }), in: 0...1)
+                            Button("恢复自动对焦") { camera.autoFocus() }
+                        }
+                    }
+                }.modifier(SoftCameraEdges()).navigationTitle("专业参数").toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showPro = false } } }
+            }.navigationViewStyle(.stack)
+        }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true }) {
+            VStack(spacing: 24) {
+                HStack { Spacer(); Button("跳过") { tutorialDone = true; showTutorial = false }.modifier(CameraButton()) }
+                TabView(selection: $tutorialPage) {
+                    ForEach(0..<4) { index in
+                        VStack(spacing: 20) {
+                            Image(systemName: ["camera.aperture", "camera", "square.grid.3x3", "slider.horizontal.3"][index]).font(.system(size: 64, weight: .light))
+                            Text(["欢迎使用 Finnera", "选择你的相机", "打造自己的色彩", "掌控摄影参数"][index]).font(.largeTitle.bold())
+                            Text(["拍摄与处理均在设备上完成。", "切换 CCD、胶片、人像与原生模式。双指捏合变焦。", "拖动二维调色盘调整影调和色彩。", "通过专业面板调节设备支持的曝光、ISO、快门和对焦。"][index]).multilineTextAlignment(.center)
+                        }.padding(24).tag(index)
+                    }
+                }.tabViewStyle(.page)
+                Button(tutorialPage == 3 ? "开始拍摄" : "下一步") {
+                    if tutorialPage == 3 { tutorialDone = true; showTutorial = false }
+                    else { withAnimation { tutorialPage += 1 } }
+                }.modifier(CameraButton())
+            }.padding(24).preferredColorScheme(.dark)
+        }.preferredColorScheme(.dark).onAppear { camera.start(); if !tutorialDone { showTutorial = true } }.onDisappear { camera.stop() }
     }
 }
 struct CameraButton: ViewModifier {
