@@ -8,6 +8,12 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - name: Require Duo-capable SDK
+        run: |
+          xcodebuild -version
+          SDK=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK: $SDK"
+          python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split("."))) >= (27,1), "iOS 27.1 SDK or newer required"' "$SDK"
       - run: brew install xcodegen
       - run: xcodegen generate
       - run: xcodebuild -project Finnera.xcodeproj -scheme Finnera -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedData build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
