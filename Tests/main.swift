@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 for size in [CGSize(width: 4032, height: 3024), CGSize(width: 3024, height: 4032),
              CGSize(width: 1179, height: 2556), CGSize(width: 6144, height: 4608)] {

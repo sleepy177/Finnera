@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 
 enum Framing {
     // Ratios are short side / long side, independent of device orientation.
