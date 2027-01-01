@@ -288,7 +288,10 @@ struct MovieDraftView: View {
                 Button("关闭") { dismiss() }
                 Spacer()
                 Button("分享") { player?.pause(); sharing = true }
-                Button("存入相册") { player?.pause(); camera.saveMovie() }.disabled(camera.busy)
+                Menu("保存") {
+                    Button("保留在 App 内") { player?.pause(); camera.saveMovie(localOnly: true) }
+                    Button("存入相册") { player?.pause(); camera.saveMovie() }
+                }.disabled(camera.busy)
             }
             if let player { VideoPlayer(player: player) }
             if !camera.message.isEmpty { Text(camera.message).font(.caption) }
@@ -296,7 +299,7 @@ struct MovieDraftView: View {
         }.padding()
         .onAppear { player = AVPlayer(url: url) }
         .onDisappear { player?.pause() }
-        .onChange(of: camera.pendingMovie) { if $0 == nil { dismiss() } }
+        .onChange(of: camera.pendingMovie) { _, next in if next != url { dismiss() } }
         .sheet(isPresented: $sharing) { ShareSheet(items: [url]) }
         .confirmationDialog("永久删除这段未保存的录像？", isPresented: $confirm, titleVisibility: .visible) {
             Button("删除草稿", role: .destructive) { player?.pause(); camera.discardMovie() }

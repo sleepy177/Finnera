@@ -535,10 +535,6 @@ enum JournalCaptureArchive {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("JournalCaptureArchive", isDirectory: true)
     }
-    static func store(_ data: Data) throws {
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try data.write(to: folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("jpg"), options: .atomic)
-    }
     static func files() -> [URL] {
         let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? []
         return urls.filter { $0.pathExtension == "jpg" }.sorted {
@@ -598,7 +594,13 @@ struct JournalAppPhotoPicker: View {
                     }.disabled(loading || (selected.isEmpty && !useRecent))
                 }
             }
-            .task { files = await Task.detached { JournalCaptureArchive.files() }.value }
+            .modifier(SoftCameraEdges())
+            .task {
+                let recentFiles = (try? await MediaStore.shared.index().items) ?? []
+                let stored = recentFiles.filter { $0.kind != .video && !$0.pending }
+                files = stored.map { MediaStore.shared.file($0, $0.current) } +
+                    (await Task.detached { JournalCaptureArchive.files() }.value)
+            }
         }.interactiveDismissDisabled(loading)
     }
     private func tile(_ image: UIImage, chosen: Bool, action: @escaping () -> Void) -> some View {

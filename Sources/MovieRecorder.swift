@@ -4,6 +4,9 @@ import CoreImage
 // Each capture session delivers video and audio on a single serial queue.
 final class MovieRecorder {
     private let writer: AVAssetWriter
+    let url: URL
+    private var nextCapacityCheck = 0.0
+    private(set) var remainingBytes: Int64?
     private let codec: AVVideoCodecType
     private let sound: Bool
     private var audio: AVAssetWriterInput?
@@ -24,17 +27,21 @@ final class MovieRecorder {
         return (last - first).seconds
     }
     enum Failure: LocalizedError {
-        case format, write, empty
+        case format, write, empty, storage
         var errorDescription: String? {
             switch self {
             case .format: return "当前配置不支持所选编码或音轨"
             case .write: return "录像写入失败，请检查存储空间"
+            case .storage: return "存储空间不足，已停止录制"
             case .empty: return "录像没有有效画面"
             }
         }
     }
     init(url: URL, hevc: Bool, sound: Bool) throws {
+        try CaptureCapacity.check(url)
+        self.url = url
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
         codec = hevc ? .hevc : .h264
         self.sound = sound
     }
@@ -69,6 +76,11 @@ final class MovieRecorder {
     @discardableResult
     func append(_ image: CIImage, time: CMTime, context: CIContext) throws -> CIImage? {
         guard !paused, time.isNumeric else { return nil }
+        if elapsed >= nextCapacityCheck {
+            remainingBytes = CaptureCapacity.bytes(at: url)
+            if let remainingBytes, remainingBytes < CaptureCapacity.margin { throw Failure.storage }
+            nextCapacityCheck = elapsed + 2
+        }
         if first == nil { try begin(image, time: time) }
         guard writer.status == .writing, let adaptor, let pool = adaptor.pixelBufferPool else {
             throw writer.error ?? Failure.write
@@ -131,5 +143,17 @@ final class MovieRecorder {
         writer.finishWriting { [writer] in
             completion(writer.status == .completed ? nil : (writer.error ?? Failure.write))
         }
+    }
+}
+
+enum CaptureCapacity {
+    static let margin: Int64 = 64 * 1024 * 1024
+    static func bytes(at url: URL) -> Int64? {
+        // A missing reading is unknown, not an empty disk.
+        let values = try? url.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
+    }
+    static func check(_ url: URL) throws {
+        if let bytes = bytes(at: url), bytes < margin { throw MovieRecorder.Failure.storage }
     }
 }

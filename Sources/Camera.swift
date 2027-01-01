@@ -30,8 +30,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var shotLocation: CLLocation?
     var shotProperties: [String:Any] { guard let data = original ?? photo, let source = CGImageSourceCreateWithData(data as CFData,nil) else { return [:] }; return CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] ?? [:] }
     func removeShotLocation() {
+        guard unsaved, !busy else { return }
         shotLocation = nil
-        if unsaved, let data = photo { do { try persistDraft(data,original:original) } catch { message = error.localizedDescription } }
+        guard let draft else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do { self.draft = try await MediaStore.shared.update(draft, removeLocation: true) }
+            catch {
+                if let lat = draft.latitude, let lon = draft.longitude { shotLocation = CLLocation(latitude: lat, longitude: lon) }
+                message = error.localizedDescription
+            }
+        }
     }
     var shotModel: String { (shotProperties[kCGImagePropertyTIFFDictionary as String] as? [String:Any])?[kCGImagePropertyTIFFModel as String] as? String ?? UIDevice.current.model }
     private let queue = DispatchQueue(label: "finnera.capture")
@@ -46,7 +56,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var pairedDraft = false
     private var liveStill: Data?
     private var liveMovie: URL?
-    private static var liveURL: URL { draftURL.deletingLastPathComponent().appendingPathComponent("FinneraLive.mov") }
+    private(set) var draftMotion: URL?
+    private(set) var rawData: Data?
+    private var capturedRaw: Data?
     private func refreshLiveSupport() {
         let brackets = output.maxBracketedCapturePhotoCount >= 3 && output.availablePhotoCodecTypes.contains(.jpeg)
         DispatchQueue.main.async { self.canBracket = brackets; if !brackets { self.stack = .single } }
@@ -139,17 +151,13 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.recording = false
                 self.busy = false
                 self.paused = false
-                if let error {
-                    try? FileManager.default.removeItem(at: Self.movieDraftURL)
-                    self.message = reason ?? error.localizedDescription
-                } else {
-                    self.pendingMovie = Self.movieDraftURL
-                    self.message = reason ?? "录像完成，请保存"
-                }
+                if FileManager.default.fileExists(atPath: recorder.url.path) { self.pendingMovie = recorder.url }
+                self.message = reason ?? error?.localizedDescription ?? "录像完成，请保存"
             }
         }
     }
     private func stopStream() {
+        queue.async { if self.movieOutput.isRecording { self.movieOutput.stopRecording() } }
         previewQueue.async { self.finishStream("录像中断，请检查已录制片段") }
     }
     func toggleRecording() {
@@ -172,8 +180,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     if self.session.canAddInput(input) { self.session.addInput(input); self.audioInput = input }
                     self.session.commitConfiguration()
                 }
-                let url = Self.movieDraftURL
-                do { try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true) } catch { DispatchQueue.main.async { self.busy = false; self.message = error.localizedDescription }; return }
+                let url: URL
+                do {
+                    url = try MediaStore.newMovie(dual: false)
+                    try CaptureCapacity.check(url)
+                } catch { DispatchQueue.main.async { self.busy = false; self.message = error.localizedDescription }; return }
                 guard !FileManager.default.fileExists(atPath: url.path) else { DispatchQueue.main.async { self.pendingMovie = url; self.busy = false; self.message = "请先处理上一段录像" }; return }
                 if useStream {
                     guard self.videoOutput.connection(with: .video)?.isActive == true else {
@@ -212,35 +223,55 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL, from connections: [AVCaptureConnection], error: Error?) {
         let successful = error == nil || ((error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true)
-        DispatchQueue.main.async { self.recording = false; self.busy = false; if successful { self.pendingMovie = outputFileURL; self.message = "录像完成，请保存" } else { try? FileManager.default.removeItem(at: outputFileURL); self.message = error?.localizedDescription ?? "录像失败" } }
+        DispatchQueue.main.async {
+            self.recording = false; self.busy = false
+            if FileManager.default.fileExists(atPath: outputFileURL.path) { self.pendingMovie = outputFileURL }
+            self.message = successful ? "录像完成，请保存" : error?.localizedDescription ?? "录像失败"
+        }
     }
     func acceptDualPhoto(_ data: Data) {
         guard !unsaved else { message = "请先处理上一张照片"; return }
         shotDate = Date(); shotLocation = captureLocation.current
-        fused = nil; recipe = Recipe(); photo = data; original = data; unsaved = true
-        showDevelopment(data, ratio: nil)
-        do { try persistDraft(data, original: data) } catch { message = error.localizedDescription }
+        receive(data, original: data, recipe: Recipe(), origin: .dual)
     }
     func acceptDualMovie(_ url: URL) {
         guard pendingMovie == nil else { message = "请先保存上一段录像"; return }
-        do { try FileManager.default.createDirectory(at: Self.movieDraftURL.deletingLastPathComponent(), withIntermediateDirectories: true); try FileManager.default.moveItem(at: url, to: Self.movieDraftURL); pendingMovie = Self.movieDraftURL; message = "双摄录像完成" } catch { pendingMovie = url; message = error.localizedDescription }
+        pendingMovie = url
+        message = "双摄录像完成"
     }
+    private func nextMovie() async -> URL? { try? await MediaStore.shared.pendingMovies().first }
     func discardMovie() {
         guard !busy, !recording, let url = pendingMovie else { return }
-        do {
-            if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-            pendingMovie = nil
-            message = ""
-        } catch { message = error.localizedDescription }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                try await Task.detached { try FileManager.default.removeItem(at: url) }.value
+                pendingMovie = await nextMovie()
+                message = ""
+            } catch { message = error.localizedDescription }
+        }
     }
-    func saveMovie() {
+    func saveMovie(localOnly: Bool = false) {
         guard let url = pendingMovie, !busy, !recording else { return }
         busy = true
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else { DispatchQueue.main.async { self.busy = false; self.message = "请允许添加照片" }; return }
-            PHPhotoLibrary.shared().performChanges { PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: url, options: nil) } completionHandler: { success, error in
-                DispatchQueue.main.async { self.busy = false; if success { do { try FileManager.default.removeItem(at: url); self.pendingMovie = nil; self.message = "录像已保存" } catch { self.message = "录像已保存，但草稿清理失败" } } else { self.message = error?.localizedDescription ?? "录像保存失败" } }
-            }
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let date = (try? url.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? Date()
+                let archived = try await MediaStore.shared.importMovie(url, date: date,
+                    origin: url.lastPathComponent.hasPrefix("Recording-Dual-") ? .dual : .camera, systemID: nil)
+                // The only delete is after the complete movie is durably archived.
+                try await Task.detached { try FileManager.default.removeItem(at: url) }.value
+                pendingMovie = await nextMovie()
+                message = "录像已保留在 App 内"
+                guard !localOnly else { return }
+                do {
+                    let id = try await MediaExport.movie(MediaStore.shared.file(archived, archived.current))
+                    _ = try await MediaStore.shared.update(archived, systemID: id)
+                    message = "录像已保存"
+                } catch { message = "录像已保留在 App 内 · " + error.localizedDescription }
+            } catch { message = error.localizedDescription }
         }
     }
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -368,51 +399,94 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var fused: Data?
     var editSource: Data? { fused ?? original }
     var canEdit: Bool { original != nil && !pairedDraft && !busy && !recording }
+    private(set) var draft: Moment?
+    private var sourceID: UUID?
+    private var origin: Moment.Origin = .camera
+    private var exportedID: String?
+    private var systemWriteSucceeded = false
+
     func develop(_ settings: Recipe) {
         guard canEdit, let original, let source = editSource else { return }
         busy = true
-        DispatchQueue.global(qos: .userInitiated).async {
-            let output = settings.render(source)
-            DispatchQueue.main.async {
-                defer { self.busy = false }
-                guard let output else { self.message = "处理失败，已保留原片"; return }
-                self.recipe = settings
-                self.photo = output
-                self.unsaved = true
-                do { try self.persistDraft(output, original: original) }
-                catch { self.message = error.localizedDescription }
+        let old = draft
+        Task { @MainActor in
+            defer { busy = false }
+            guard let output = await Task.detached(priority: .userInitiated, operation: { settings.render(source) }).value else {
+                message = "处理失败，已保留原片"; return
             }
+            do {
+                if let old {
+                    draft = try await MediaStore.shared.edit(old, image: output, recipe: PropertyListEncoder().encode(settings))
+                } else {
+                    var packet = try makePacket(output, original: original)
+                    packet.recipe = try PropertyListEncoder().encode(settings)
+                    draft = try await MediaStore.shared.create(packet)
+                }
+                recipe = settings
+                photo = output
+                unsaved = true
+                systemWriteSucceeded = false
+                exportedID = nil
+                message = "已更新照片草稿"
+            } catch { message = error.localizedDescription }
         }
     }
-    private static var movieDraftURL: URL { draftURL.deletingLastPathComponent().appendingPathComponent("FinneraMovie.mov") }
-    private static var draftURL: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("FinneraDraft.plist") }
     override init() {
         super.init()
-        defer { if photo != nil && thumbnail == nil { updateThumbnail() } }
-        captureLocation.enable(UserDefaults.standard.bool(forKey:"finnera.location.enabled"))
-        if FileManager.default.fileExists(atPath: Self.movieDraftURL.path) { pendingMovie = Self.movieDraftURL }
-        if let data = try? Data(contentsOf: Self.draftURL), let draft = try? PropertyListDecoder().decode([String: Data].self, from: data), let image = draft["photo"] {
-            if let d = draft["date"], let dates = try? PropertyListDecoder().decode([Date].self,from:d), let date = dates.first { shotDate = date }
-            if let d = draft["location"], let c = try? PropertyListDecoder().decode([Double].self,from:d), c.count == 2 { shotLocation = CLLocation(latitude:c[0],longitude:c[1]) }
-            fused = draft["fusion"]
-            if let data = draft["recipe"], let settings = try? PropertyListDecoder().decode(Recipe.self, from: data) { recipe = settings }
-            photo = image; original = draft["original"]; unsaved = true; pairedDraft = draft["live"] != nil && FileManager.default.fileExists(atPath: Self.liveURL.path)
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            pendingMovie = await nextMovie()
+            do { try await MediaStore.shared.migrateDraft() }
+            catch { message = "旧草稿仍保留在设备中 · " + error.localizedDescription }
+            do {
+                let index = try await MediaStore.shared.index()
+                if index.unreadable > 0 { message = "部分本地影像需恢复，原文件已保留" }
+                guard let item = index.items.first(where: { $0.pending && $0.kind != .video }) else { return }
+                let data = try await MediaStore.shared.packet(item)
+                draft = item
+                shotDate = data.date
+                if let lat = data.latitude, let lon = data.longitude {
+                    shotLocation = CLLocation(latitude: lat, longitude: lon)
+                }
+                fused = data.fusion; rawData = data.raw; origin = data.origin
+                recipe = (try? PropertyListDecoder().decode(Recipe.self, from: data.recipe)) ?? Recipe()
+                draftMotion = data.motion
+                pairedDraft = draftMotion != nil
+                original = data.original; photo = data.image; unsaved = true
+                message = "已恢复上次未保存的照片"
+            } catch { message = error.localizedDescription }
         }
     }
-    private func persistDraft(_ image: Data, original: Data?) throws {
-        var draft = ["photo": image]
-        draft["fusion"] = fused
-        draft["recipe"] = try PropertyListEncoder().encode(recipe)
-        draft["date"] = try? PropertyListEncoder().encode([shotDate])
-        if let l = shotLocation { draft["location"] = try? PropertyListEncoder().encode([l.coordinate.latitude,l.coordinate.longitude]) }
-        if pairedDraft { draft["live"] = Data([1]) }
-        if let original = original { draft["original"] = original }
-        let url = Self.draftURL
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try PropertyListEncoder().encode(draft).write(to: url, options: .atomic)
+    private func makePacket(_ image: Data, original: Data) throws -> PhotoPacket {
+        try PhotoPacket(image: image, original: original, recipe: PropertyListEncoder().encode(recipe),
+                        date: shotDate, origin: origin, latitude: shotLocation?.coordinate.latitude,
+                        longitude: shotLocation?.coordinate.longitude, fusion: fused, raw: rawData,
+                        motion: draftMotion, parent: sourceID)
     }
-    private func removeDraft() throws {
-        if FileManager.default.fileExists(atPath: Self.draftURL.path) { try FileManager.default.removeItem(at: Self.draftURL) }
+    private func receive(_ image: Data, original: Data, recipe: Recipe, origin: Moment.Origin = .camera,
+                         fusion: Data? = nil, raw: Data? = nil, motion: URL? = nil, series: Int = 0) {
+        self.recipe = recipe; self.origin = origin
+        sourceID = nil; draft = nil; exportedID = nil; systemWriteSucceeded = false
+        fused = fusion; rawData = raw; draftMotion = motion; pairedDraft = motion != nil
+        self.original = original; photo = image; unsaved = true; busy = true
+        if series <= 1 { showDevelopment(image, ratio: recipe.ratio) }
+        Task { @MainActor in
+            do {
+                let packet = try makePacket(image, original: original)
+                let saved = try await MediaStore.shared.create(packet)
+                draft = saved
+                if let motion, let resource = saved.motion {
+                    draftMotion = MediaStore.shared.file(saved, resource)
+                    try? FileManager.default.removeItem(at: motion)
+                }
+                busy = false
+                if series > 0 { save(continueSeries: series - 1) }
+            } catch {
+                busy = false
+                message = "草稿写入失败，请立即保存照片 · " + error.localizedDescription
+            }
+        }
     }
     @Published var unsaved = false
     @Published var front = false
@@ -591,6 +665,11 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self?.filteredFrame = nil
             self?.previewQueue.async { [weak self] in self?.previewContext.clearCaches(); Look.context.clearCaches() }
         })
+        lifecycleObservers.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self, self.recording, let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .began else { return }
+            self.stopStream()
+        })
         lifecycleObservers.append(center.addObserver(forName: .AVCaptureSessionWasInterrupted, object: session, queue: nil) { [weak self] _ in
             self?.stopStream()
             DispatchQueue.main.async { self?.ready = false; self?.message = "相机会话暂时中断" }
@@ -629,12 +708,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         printGeneration += 1
         development = nil
     }
+    private var thumbnailToken = UUID()
     private func updateThumbnail() {
         cancelDevelopment()
-        guard let photo else { thumbnail = nil; return }
+        guard let photo else { thumbnailToken = UUID(); thumbnail = nil; return }
+        let token = UUID()
+        thumbnailToken = token
         DispatchQueue.global(qos: .utility).async {
             let thumb = PrintFrame.thumbnail(photo, limit: 160)
-            DispatchQueue.main.async { if self.photo == photo { self.thumbnail = thumb } }
+            DispatchQueue.main.async { if self.thumbnailToken == token { self.thumbnail = thumb } }
         }
     }
     private func showDevelopment(_ data: Data, ratio: CGFloat?) {
@@ -657,12 +739,27 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         shutterSounds.play(cue)
         Feedback.shutter()
     }
+    private var authorizing = false
     func start() {
-        queue.async { self.wantsRunning = true; self.observeSession() }
+        captureLocation.enable(UserDefaults.standard.bool(forKey: "finnera.location.enabled"))
+        queue.async {
+            self.wantsRunning = true
+            self.observeSession()
+            guard !self.authorizing else { return }
+            if self.session.isRunning {
+                DispatchQueue.main.async { self.ready = true }
+                return
+            }
+            self.authorizing = true
+            self.requestCamera()
+        }
+    }
+    private func requestCamera() {
         AVCaptureDevice.requestAccess(for: .video) { allowed in
-            guard allowed else { DispatchQueue.main.async { self.message = "请在设置中允许相机权限" }; return }
             self.queue.async {
+                self.authorizing = false
                 guard self.wantsRunning else { return }
+                guard allowed else { DispatchQueue.main.async { self.message = "请在设置中允许相机权限" }; return }
                 if self.input == nil {
                     self.session.beginConfiguration()
                     self.session.sessionPreset = .photo
@@ -697,7 +794,24 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
         }
     }
-    func stop(completion: (() -> Void)? = nil) { cancelDevelopment(); setTorch(false); ready = false; queue.async { self.wantsRunning = false; self.stopStream(); if self.movieOutput.isRecording { self.movieOutput.stopRecording() }; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
+    func stop(completion: (() -> Void)? = nil) {
+        cancelDevelopment()
+        captureLocation.enable(false)
+        setTorch(false)
+        ready = false
+        remaining = 0
+        queue.async {
+            self.wantsRunning = false
+            self.stopStream()
+            if self.movieOutput.isRecording { self.movieOutput.stopRecording() }
+            if self.session.isRunning { self.session.stopRunning() }
+            DispatchQueue.main.async {
+                self.ready = false
+                self.filteredFrame = nil
+                completion?()
+            }
+        }
+    }
     private var remaining = 0
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?, series: Int = 0) {
         guard ready, !busy, !switching, !recording else { message = "相机正在准备或处理，请稍后重试"; return }
@@ -772,7 +886,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 
     private func resolveStill(_ error: Error?) {
         let snapshot = captureRecipe, mode = activeStack
-        let captured = frames
+        let captured = frames, raw = capturedRaw
+        capturedRaw = nil
         frames.removeAll()
         guard let original = captured.first?.data else {
             DispatchQueue.main.async { self.busy = false; self.message = error?.localizedDescription ?? "未收到有效照片" }
@@ -790,19 +905,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.busy = false
                 self.message = mode != .single && master == nil ? "无法可靠合成，已保留单帧" : ""
                 if data == nil { self.message = "处理失败，已保留原片" }
-                self.recipe = snapshot
-                self.fused = master
-                self.photo = data ?? original
-                if self.remaining <= 1 { self.showDevelopment(data ?? original, ratio: snapshot.ratio) }
-                self.original = original
-                self.unsaved = true
-                do { try self.persistDraft(data ?? original, original: original) }
-                catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)"; self.remaining = 0; return }
-                if self.remaining > 0 && data != nil && error == nil {
-                    let count = self.remaining
-                    self.remaining = 0
-                    self.save(continueSeries: count - 1)
-                }
+                let series = data != nil && error == nil ? self.remaining : 0
+                self.remaining = 0
+                self.receive(data ?? original, original: original, recipe: data == nil ? Recipe() : snapshot,
+                             fusion: master, raw: raw, series: series)
             }
         }
     }
@@ -814,27 +920,28 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let still = liveStill, movie = liveMovie
         liveCapture = false; liveStill = nil; liveMovie = nil
         DispatchQueue.main.async {
-            defer { self.busy = false }
-            guard error == nil, let still = still, let movie = movie else {
-                if let movie { try? FileManager.default.removeItem(at: movie) }
-                if let still { self.acceptDualPhoto(still); self.message = "实况视频不可用，已保留照片" }
-                else { self.message = error?.localizedDescription ?? "实况照片拍摄失败" }
+            guard let still else {
+                self.busy = false
+                self.message = error?.localizedDescription ?? "实况照片拍摄失败"
                 return
             }
-            do {
-                try FileManager.default.createDirectory(at: Self.liveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if FileManager.default.fileExists(atPath: Self.liveURL.path) { try FileManager.default.removeItem(at: Self.liveURL) }
-                try FileManager.default.moveItem(at: movie, to: Self.liveURL)
-                self.fused = nil
-                self.recipe = Recipe()
-                self.pairedDraft = true
-                try self.persistDraft(still, original: still)
-                self.photo = still; self.original = still; self.unsaved = true; self.message = "实况照片已拍摄"
-                self.showDevelopment(still, ratio: nil)
-            } catch { self.pairedDraft = false; self.acceptDualPhoto(still); self.message = error.localizedDescription }
+            self.message = movie == nil ? "实况视频不可用，已保留照片" : "实况照片已拍摄"
+            self.receive(still, original: still, recipe: Recipe(), motion: movie)
         }
     }
-    func discard() { guard !busy else { return }; do { try removeDraft(); if FileManager.default.fileExists(atPath: Self.liveURL.path) { try FileManager.default.removeItem(at: Self.liveURL) }; pairedDraft = false; unsaved = false; photo = nil; original = nil; fused = nil; message = "" } catch { message = error.localizedDescription } }
+    func discard() {
+        guard !busy else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                if let draft { try await MediaStore.shared.delete(draft) }
+                else if let motion = draftMotion, unsaved { try? FileManager.default.removeItem(at: motion) }
+                draft = nil; pairedDraft = false; draftMotion = nil; unsaved = false
+                photo = nil; original = nil; fused = nil; rawData = nil; message = ""
+            } catch { message = error.localizedDescription }
+        }
+    }
     func flip() {
         guard ready, !busy, !switching, !recording else { message = "相机正在准备或处理，请稍后重试"; return }
         switching = true
@@ -900,62 +1007,37 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) && !manual { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure }
         }
     }
-    private func metadataJPEG(_ data: Data) -> Data {
-        guard let source = CGImageSourceCreateWithData(data as CFData,nil), let type = CGImageSourceGetType(source) else { return data }
-        let buffer = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(buffer,type,1,nil) else { return data }
-        var properties = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] ?? [:]
-        let originalProps = shotProperties
-        for key in [kCGImagePropertyTIFFDictionary,kCGImagePropertyExifDictionary] {
-            if let value = originalProps[key as String] { properties[key as String] = value }
-        }
-        if var exif = properties[kCGImagePropertyExifDictionary as String] as? [String:Any] {
-            exif[kCGImagePropertyExifPixelXDimension as String] = properties[kCGImagePropertyPixelWidth as String]
-            exif[kCGImagePropertyExifPixelYDimension as String] = properties[kCGImagePropertyPixelHeight as String]
-            properties[kCGImagePropertyExifDictionary as String] = exif
-        }
-        var tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String:Any] ?? [:]
-        tiff[kCGImagePropertyTIFFModel as String] = shotModel
-        tiff[kCGImagePropertyTIFFMake as String] = "Apple"
-        tiff.removeValue(forKey:kCGImagePropertyTIFFOrientation as String)
-        properties[kCGImagePropertyTIFFDictionary as String] = tiff
-        if let l = shotLocation {
-            properties[kCGImagePropertyGPSDictionary as String] = [kCGImagePropertyGPSLatitude as String:abs(l.coordinate.latitude),kCGImagePropertyGPSLatitudeRef as String:l.coordinate.latitude >= 0 ? "N":"S",kCGImagePropertyGPSLongitude as String:abs(l.coordinate.longitude),kCGImagePropertyGPSLongitudeRef as String:l.coordinate.longitude >= 0 ? "E":"W"]
-        } else { properties.removeValue(forKey:kCGImagePropertyGPSDictionary as String) }
-        CGImageDestinationAddImageFromSource(dest,source,0,properties as CFDictionary)
-        return CGImageDestinationFinalize(dest) ? buffer as Data : data
-    }
-    func save(continueSeries: Int = 0) {
-        guard let data = photo, unsaved, !busy else { return }
-        let paired = pairedDraft ? Self.liveURL : nil
-        let date = shotDate, location = shotLocation
-        let export = paired == nil ? metadataJPEG(data) : data
+    func save(continueSeries: Int = 0, localOnly: Bool = false) {
+        guard let data = photo, let original, unsaved, !busy else { return }
         busy = true
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                DispatchQueue.main.async { self.busy = false; self.message = "请在设置中允许添加照片" }; return
-            }
-            PHPhotoLibrary.shared().performChanges {
-                let request = PHAssetCreationRequest.forAsset()
-                request.creationDate = date; request.location = location
-                request.addResource(with: .photo, data: export, options: nil)
-                if let paired = paired { request.addResource(with: .pairedVideo, fileURL: paired, options: nil) }
-            } completionHandler: { success, error in
-                var archiveError: String?
-                if success {
-                    do { try JournalCaptureArchive.store(export) }
-                    catch { archiveError = error.localizedDescription }
+        Task { @MainActor in
+            do {
+                let packet = try makePacket(data, original: original)
+                // A failed local write must not prevent emergency export to Photos.
+                if draft == nil {
+                    do { draft = try await MediaStore.shared.create(packet) }
+                    catch { if localOnly { throw error } }
                 }
-                let archiveFailure = archiveError
-                DispatchQueue.main.async {
-                    self.busy = false
-                    self.message = success ? (archiveFailure == nil ? "已保存到相册" : "已保存到相册，但 App 内归档失败") : (error?.localizedDescription ?? "保存失败")
-                    if success { self.unsaved = false; self.pairedDraft = false; do { try self.removeDraft(); if let paired = paired { try FileManager.default.removeItem(at: paired) } } catch { self.message = "照片已保存，但草稿清理失败" }; if Feedback.enabled && continueSeries == 0 { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
-                    if success && continueSeries > 0 && self.ready && !self.switching {
-                        let recipe = self.recipe
-                        self.capture(recipe.look, strength: recipe.strength, tone: recipe.tone, chroma: recipe.chroma, ratio: recipe.ratio, series: continueSeries)
-                    }
+                if !localOnly && !systemWriteSucceeded {
+                    exportedID = try await MediaExport.photo(packet)
+                    systemWriteSucceeded = true
                 }
+                if let draft {
+                    let final = try await MediaStore.shared.update(draft, fileAway: true, systemID: exportedID)
+                    sourceID = final.id
+                    self.draft = nil
+                    message = localOnly ? "照片已保留在 App 内" : "已保存到相册"
+                } else { message = "已保存到相册，但 App 内归档失败" }
+                unsaved = false
+                busy = false
+                if Feedback.enabled && continueSeries == 0 { UINotificationFeedbackGenerator().notificationOccurred(.success) }
+                if continueSeries > 0 && ready && !switching {
+                    capture(recipe.look, strength: recipe.strength, tone: recipe.tone, chroma: recipe.chroma,
+                            ratio: recipe.ratio, series: continueSeries)
+                }
+            } catch {
+                busy = false
+                message = systemWriteSucceeded ? "系统相册已保存，请重试本地归档" : error.localizedDescription
             }
         }
     }

@@ -105,6 +105,19 @@ struct CameraScreen: View {
     @State private var editing = false
     @State private var showPhoto = false
     @State private var videoMode = false
+    @State private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    private func protectPendingWrite() {
+        guard backgroundTask == .invalid, changing || recordingActive else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Finnera.capture") {
+            endProtection()
+        }
+    }
+    private func endProtection() {
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
+    }
     @State private var recordingStarted: Date?
     @State private var timerSeconds = 0
     @State private var countdown = 0
@@ -267,7 +280,10 @@ struct CameraScreen: View {
                     Spacer()
                     Button { showPhotoInfo.toggle() } label: { Image(systemName:"info.circle") }
                     Button("影像手账") { showJournal = true }.disabled(camera.photo == nil || camera.busy)
-                    Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
+                    Menu("保存") {
+                        Button("保留在 App 内") { camera.save(localOnly: true) }
+                        Button("保存到相册") { camera.save() }
+                    }.disabled(camera.busy || !camera.unsaved)
                 }.padding()
             }.sheet(isPresented: $editing) {
                 if let data = camera.editSource {
@@ -448,8 +464,10 @@ struct CameraScreen: View {
             withAnimation(motion) { dual = false }
             guard dualChanging else { return }
             dualChanging = false
-            if scenePhase == .active && !browsing { camera.start() }
-            camera.setVideoMode(videoMode, quality: camera.videoQuality)
+            if scenePhase == .active && !browsing {
+                camera.start()
+                camera.setVideoMode(videoMode, quality: camera.videoQuality)
+            }
         }
         if let view = dualCapture.view { view.stop(completion: resume) }
         else { resume() }
@@ -601,7 +619,10 @@ struct CameraScreen: View {
         if camera.unsaved || camera.pendingMovie != nil {
             HStack {
                 if camera.unsaved {
-                    Button { camera.save() } label: { Label("保存到相册", systemImage: "square.and.arrow.down") }
+                    Menu {
+                        Button("保留在 App 内") { camera.save(localOnly: true) }
+                        Button("保存到相册") { camera.save() }
+                    } label: { Label("保存", systemImage: "square.and.arrow.down") }
                 }
                 if camera.pendingMovie != nil {
                     Button { reviewMovie = true } label: { Label("查看录像", systemImage: "play.rectangle") }
@@ -953,6 +974,7 @@ struct CameraScreen: View {
     }
     var body: some View {
         colorMonitoredCamera
+            .onChange(of: changing || recordingActive) { _, active in if !active { endProtection() } }
             .animation(motion, value: bodyStyle)
             .animation(motion, value: grid)
             .preferredColorScheme(.dark)
@@ -962,7 +984,11 @@ struct CameraScreen: View {
             }
             .onDisappear { level.stop(); cancelCountdown(); camera.stop() }
             .onChange(of: scenePhase) { phase in
-                if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
+                if phase == .background {
+                    protectPendingWrite()
+                    level.stop(); cancelCountdown(); camera.stop()
+                    if dual { leaveDual() }
+                }
                 else if phase == .active {
                     if showLevel { level.start() }
                     if tutorialDone && !showTutorial && !browsing && !dual && !dualChanging { camera.start() }

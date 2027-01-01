@@ -84,7 +84,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
             if self.writer != nil { self.finishMovie(); return }
             guard !self.stopped && !self.failed else { DispatchQueue.main.async { self.bridge?.busy = false }; return }
             do {
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+                let url = try MediaStore.newMovie(dual: true)
                 guard self.session.isRunning else { throw MovieRecorder.Failure.empty }
                 if !self.audioConnected && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized { self.connectAudio() }
                 let sound = self.audioConnected && self.audioOutput.connection(with: .audio)?.isActive == true
@@ -106,8 +106,8 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
             DispatchQueue.main.async {
                 self.bridge?.recording = false; self.bridge?.busy = false; self.bridge?.paused = false
                 if let error {
-                    self.onError?((failure ?? error).localizedDescription)
-                    try? FileManager.default.removeItem(at: url)
+                    if FileManager.default.fileExists(atPath: url.path) { self.onMovie?(url) }
+                    self.onError?((failure ?? error).localizedDescription + " · 请检查录像草稿")
                 } else {
                     self.onMovie?(url)
                     if let failure { self.onError?(failure.localizedDescription) }
