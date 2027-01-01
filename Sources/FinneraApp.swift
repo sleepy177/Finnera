@@ -1603,7 +1603,7 @@ struct CameraScreen: View {
                 }.padding(16).frame(maxWidth: 560)
             }.modifier(SoftCameraEdges())
         }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true; if scenePhase == .active && !dual { camera.start() } }) {
-            FinneraTutorial(page:$tutorialPage) { tutorialDone = true; showTutorial = false }
+            FinneraTutorial(page:$tutorialPage, camera:camera) { tutorialDone = true; showTutorial = false }
         }.onChange(of: showHistogram) { camera.setHistogramEnabled($0) }.onChange(of: showLevel) { enabled in if enabled && scenePhase == .active { level.start() } else { level.stop() } }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: dualCapture.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if showLevel { level.start() }; if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { level.stop(); cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
             if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
             else if phase == .active { if showLevel { level.start() }; if tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() } }
@@ -1907,6 +1907,12 @@ private struct PhotoLocationCard: View {
 
 private struct FinneraTutorial: View {
     @Binding var page: Int
+    @ObservedObject var camera: Camera
+    @State private var practiceCamera = false
+    @State private var practiceCanvas = PKCanvasView()
+    @State private var insetOffset = CGSize.zero
+    @State private var insetScale: CGFloat = 1
+    @State private var insetBase: CGFloat = 1
     let finish: () -> Void
     @State private var sampleLook = 0
     @State private var sampleZoom = 1.0
@@ -1941,11 +1947,18 @@ private struct FinneraTutorial: View {
                 }.modifier(CameraButton())
             }
         }.padding(24).preferredColorScheme(.dark)
+        .onChange(of:page) { value in if value != 1 && practiceCamera { camera.stop(); practiceCamera = false } }
     }
     @ViewBuilder private func demo(_ index:Int) -> some View {
         switch index {
         case 1:
-            VStack { Text(String(format:"%.1f×",sampleZoom)).font(.title.monospacedDigit()); Slider(value:$sampleZoom,in:1...5); Text("试试调整焦段").font(.caption) }.padding().modifier(PaletteSurface())
+            VStack {
+                if practiceCamera {
+                    CameraPreview(session:camera.session,onFocus:{ camera.focusAt($0) },device:camera.activeDevice,onRotation:{ camera.updateCaptureAngle($0) },onPreviewRotation:{ camera.updatePreviewAngle($0) })
+                        .frame(height:180).clipShape(RoundedRectangle(cornerRadius:18))
+                    Text("点击取景画面练习对焦").font(.caption)
+                } else { Button("开启真实取景练习") { practiceCamera = true; camera.start() }.modifier(CameraButton()) }
+                Text(String(format:"%.1f×",sampleZoom)).font(.title.monospacedDigit()); Slider(value:$sampleZoom,in:1...5); Text("试试调整焦段").font(.caption) }.padding().modifier(PaletteSurface())
         case 2:
             VStack {
                 RoundedRectangle(cornerRadius:18).fill([Color.gray,Color.orange,Color.teal,Color.pink][sampleLook]).frame(height:100).overlay(Image(systemName:"mountain.2").font(.largeTitle))
@@ -1955,11 +1968,11 @@ private struct FinneraTutorial: View {
         case 3:
             VStack { Text(String(format:"EV %+.1f",sampleExposure)).monospacedDigit(); Slider(value:$sampleExposure,in:-2...2); Text("试试调整曝光补偿").font(.caption) }.padding().modifier(PaletteSurface())
         case 4:
-            VStack { ZStack(alignment:sampleDual ? .bottomLeading : .topTrailing) { RoundedRectangle(cornerRadius:16).fill(Color.gray.opacity(0.3)); RoundedRectangle(cornerRadius:10).fill(Color.gray).frame(width:70,height:90).padding(8) }.frame(height:160); Button("交换画面示意") { withAnimation { sampleDual.toggle() } }.modifier(CameraButton()) }
+            VStack { ZStack(alignment:sampleDual ? .bottomLeading : .topTrailing) { RoundedRectangle(cornerRadius:16).fill(Color.gray.opacity(0.3)); RoundedRectangle(cornerRadius:10).fill(Color.gray).frame(width:70*insetScale,height:90*insetScale).padding(8).offset(insetOffset).gesture(DragGesture().onChanged { v in insetOffset = CGSize(width:min(0,max(-160,v.translation.width)),height:min(55,max(0,v.translation.height))) }).simultaneousGesture(MagnificationGesture().onChanged { v in insetScale = min(1.4,max(0.6,insetBase*v)) }.onEnded { _ in insetBase = insetScale }) }.frame(height:160); Button("交换画面示意") { withAnimation { sampleDual.toggle() } }.modifier(CameraButton()) }
         case 5:
             Toggle("实况开关示意",isOn:$sampleLive).padding().modifier(PaletteSurface())
         case 6:
-            VStack { TextField("试写一句笔记",text:$sampleNote).textFieldStyle(.roundedBorder); ZStack { RoundedRectangle(cornerRadius:12).fill(Color.gray.opacity(0.3)); Text(sampleNote.isEmpty ? "今天的记忆" : sampleNote).font(.custom("Noteworthy-Bold",size:22)) }.frame(height:100) }.padding().modifier(PaletteSurface())
+            VStack { TextField("试写一句笔记",text:$sampleNote).textFieldStyle(.roundedBorder); ZStack { RoundedRectangle(cornerRadius:12).fill(Color.gray.opacity(0.3)); Text(sampleNote.isEmpty ? "今天的记忆" : sampleNote).font(.custom("Noteworthy-Bold",size:22)); JournalCanvas(canvas:practiceCanvas) }.frame(height:150).onAppear { practiceCanvas.tool = PKInkingTool(.pen,color:.white,width:4) }; Button("清除练习笔迹") { practiceCanvas.drawing = PKDrawing() } }.padding().modifier(PaletteSurface())
         case 7:
             Label("定位需主动授权",systemImage:"location.slash").padding().modifier(PaletteSurface())
         default:
