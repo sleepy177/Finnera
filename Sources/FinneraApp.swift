@@ -310,7 +310,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private func refreshLiveSupport() {
         let brackets = output.maxBracketedCapturePhotoCount >= 3 && output.availablePhotoCodecTypes.contains(.jpeg)
         DispatchQueue.main.async { self.canBracket = brackets; if !brackets { self.stack = .single } }
-        let supported = output.isLivePhotoCaptureSupported
+        let supported = output.isLivePhotoCaptureSupported && session.sessionPreset == .photo
         if supported && !output.isLivePhotoCaptureEnabled { output.isLivePhotoCaptureEnabled = true }
         DispatchQueue.main.async { self.liveAvailable = supported; if !supported { self.liveEnabled = false } }
     }
@@ -319,6 +319,37 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published private(set) var movieAvailable = false
     @Published private(set) var videoPresets: [String] = []
     @Published var videoQuality = "1080p"
+    @Published private(set) var frameRates: [Int32] = []
+    @Published private(set) var frameRate: Int32 = 0
+    private func readFrameRates(_ device: AVCaptureDevice) {
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges
+        let rates = [Int32(24), 25, 30, 50, 60].filter { fps in
+            ranges.contains { $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps) }
+        }
+        let fixed = device.activeVideoMinFrameDuration == device.activeVideoMaxFrameDuration
+        let current = rates.first { CMTime(value: 1, timescale: $0) == device.activeVideoMinFrameDuration }
+        DispatchQueue.main.async { self.frameRates = rates; self.frameRate = fixed ? (current ?? 0) : 0 }
+    }
+    func setFrameRate(_ rate: Int32) {
+        guard !busy, !recording, !switching else { return }
+        adjustDevice { d in
+            if rate == 0 {
+                d.activeVideoMinFrameDuration = .invalid
+                d.activeVideoMaxFrameDuration = .invalid
+            } else {
+                let duration = CMTime(value: 1, timescale: rate)
+                guard d.activeFormat.videoSupportedFrameRateRanges.contains(where: {
+                    $0.minFrameDuration <= duration && duration <= $0.maxFrameDuration
+                }) else {
+                    DispatchQueue.main.async { self.message = "当前格式不支持该帧率" }
+                    return
+                }
+                d.activeVideoMinFrameDuration = duration
+                d.activeVideoMaxFrameDuration = duration
+            }
+            self.readFrameRates(d)
+        }
+    }
     private func refreshVideoPresets() {
         let choices: [(String, AVCaptureSession.Preset)] = [("720p", .hd1280x720), ("1080p", .hd1920x1080), ("4K", .hd4K3840x2160)]
         let available = choices.filter { session.canSetSessionPreset($0.1) }.map { $0.0 }
@@ -329,7 +360,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             guard !self.movieOutput.isRecording else { return }
             let preset: AVCaptureSession.Preset = !enabled ? .photo : quality == "4K" ? .hd4K3840x2160 : quality == "720p" ? .hd1280x720 : .hd1920x1080
             guard self.session.canSetSessionPreset(preset) else { DispatchQueue.main.async { self.message = "当前镜头不支持所选分辨率" }; return }
-            self.session.beginConfiguration(); self.session.sessionPreset = preset; self.session.commitConfiguration(); self.refreshLiveSupport()
+            self.session.beginConfiguration()
+            if enabled && self.output.isLivePhotoCaptureEnabled { self.output.isLivePhotoCaptureEnabled = false }
+            self.session.sessionPreset = preset
+            if #available(iOS 16, *), self.session.outputs.contains(self.videoOutput) {
+                self.videoOutput.automaticallyConfiguresOutputBufferDimensions = false
+                self.videoOutput.deliversPreviewSizedOutputBuffers = false
+            }
+            self.session.commitConfiguration()
+            self.refreshLiveSupport()
+            if enabled { DispatchQueue.main.async { self.videoQuality = quality } }
             if let c = self.videoOutput.connection(with: .video) ?? self.movieOutput.connection(with: .video), c.isVideoStabilizationSupported {
                 c.preferredVideoStabilizationMode = enabled ? .auto : .off
             }
@@ -380,6 +420,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             else { queue.async { if self.movieOutput.isRecording { self.movieOutput.stopRecording() } } }
             return
         }
+        guard ProcessInfo.processInfo.thermalState != .critical else { message = "设备过热，冷却后再录像"; return }
         let useHEVC = hevc, useStream = dataVideo
         guard pendingMovie == nil else { message = "请先保存上一段录像"; return }
         busy = true
@@ -676,6 +717,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var focus: Float = 0.5
     @Published var manualExposure = false
     private func configurePro(_ d: AVCaptureDevice) {
+        readFrameRates(d)
         DispatchQueue.main.async {
             self.minBias = d.minExposureTargetBias; self.maxBias = d.maxExposureTargetBias
             self.minISO = d.activeFormat.minISO; self.maxISO = d.activeFormat.maxISO
@@ -727,6 +769,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private func observeSession() {
         guard lifecycleObservers.isEmpty else { return }
         let center = NotificationCenter.default
+        lifecycleObservers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            let heat = ProcessInfo.processInfo.thermalState
+            if heat == .serious || heat == .critical {
+                self?.message = "设备温度较高，已降低预览负载"
+                if heat == .critical { self?.stopStream() }
+            }
+        })
+        lifecycleObservers.append(center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.cancelDevelopment()
+            self?.filteredFrame = nil
+            self?.previewQueue.async { [weak self] in self?.previewContext.clearCaches(); Look.context.clearCaches() }
+        })
         lifecycleObservers.append(center.addObserver(forName: .AVCaptureSessionWasInterrupted, object: session, queue: nil) { [weak self] _ in
             self?.stopStream()
             DispatchQueue.main.async { self?.ready = false; self?.message = "相机会话暂时中断" }
@@ -816,15 +870,19 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     if self.session.outputs.contains(self.videoOutput) {
                         DispatchQueue.main.async { self.dataVideo = true; self.movieAvailable = true }
                     } else if self.session.canAddOutput(self.movieOutput) { self.session.addOutput(self.movieOutput); DispatchQueue.main.async { self.movieAvailable = true } }
-                    self.refreshLiveSupport()
                     self.refreshVideoPresets()
                     self.configureZoom(device)
                     self.configurePro(device)
                     DispatchQueue.main.async { self.activeDevice = device }
                 }
+                self.refreshLiveSupport()
                 if !self.session.isRunning { self.session.startRunning() }
                 let running = self.session.isRunning
-                DispatchQueue.main.async { self.ready = running }
+                DispatchQueue.main.async {
+                    self.ready = running
+                    if running && self.message.contains("允许相机") { self.message = "" }
+                    if !running { self.message = "无法启动相机，请检查权限或稍后重试" }
+                }
             }
         }
     }
@@ -1206,6 +1264,22 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     private var sessionStart = CMTime.invalid
     private let ci = CIContext()
     private var rearFrame: CIImage?, frontFrame: CIImage?
+    private var primary = CGRect(x: 0, y: 0, width: 1, height: 1)
+    private var grade = Recipe()
+    private var lastDraw: CFTimeInterval = 0
+    private let delivery = DispatchSemaphore(value: 1)
+    private let gradedLayer = CALayer()
+    private var latestGrade = Recipe()
+    private var split = false
+    private var orientation: AVCaptureVideoOrientation?
+    func apply(_ recipe: Recipe, split: Bool) {
+        if self.split != split { self.split = split; setNeedsLayout() }
+        if latestGrade != recipe {
+            latestGrade = recipe
+            gradedLayer.contents = nil
+            work.async { self.grade = recipe }
+        }
+    }
     private var composition = CGRect(x: 0.64, y: 0.1, width: 0.32, height: 0.24)
     private var frontMain = false
     private var canvasAspect: CGFloat = 9.0 / 16.0
@@ -1225,7 +1299,11 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         guard let rear = rearFrame, let front = frontFrame else { return nil }
         let bounds = CGRect(origin: .zero, size: size)
         let inset = CGRect(x: composition.minX * size.width, y: (1 - composition.maxY) * size.height, width: composition.width * size.width, height: composition.height * size.height)
-        return fit(frontMain ? rear : front, into: inset).composited(over: fit(frontMain ? front : rear, into: bounds)).cropped(to: bounds)
+        let main = CGRect(x: primary.minX * size.width, y: (1 - primary.maxY) * size.height,
+                          width: primary.width * size.width, height: primary.height * size.height)
+        let combined = fit(frontMain ? rear : front, into: inset)
+            .composited(over: fit(frontMain ? front : rear, into: main)).cropped(to: bounds)
+        return grade.look.process(combined, strength: grade.strength, tone: grade.tone, chroma: grade.chroma)
     }
     private func outputSize() -> CGSize {
         let w = canvasAspect >= 1 ? 1280 : 720
@@ -1288,6 +1366,22 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         guard let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let image = CIImage(cvPixelBuffer: buffer)
         if output === rearOutput { rearFrame = image } else { frontFrame = image; return }
+        let now = CACurrentMediaTime()
+        let settings = grade
+        if settings != Recipe(), now - lastDraw > 1.0 / 20, delivery.wait(timeout: .now()) == .success {
+            lastDraw = now
+            let size = outputSize()
+            let image = composite(size: CGSize(width: size.width / 2, height: size.height / 2))
+            let preview = image.flatMap { ci.createCGImage($0, from: $0.extent) }
+            DispatchQueue.main.async {
+                if self.latestGrade == settings {
+                    CATransaction.begin(); CATransaction.setDisableActions(true)
+                    self.gradedLayer.contents = preview
+                    CATransaction.commit()
+                }
+                self.delivery.signal()
+            }
+        }
         guard let writer = writer, let input = writerInput, let adaptor = adaptor, input.isReadyForMoreMediaData, let image = composite(size: movieSize) else { return }
         let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         if !started { writer.startSession(atSourceTime: time); sessionStart = time; started = true }
@@ -1313,7 +1407,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     override init(frame: CGRect) {
         super.init(frame: frame)
         rear.videoGravity = .resizeAspectFill; front.videoGravity = .resizeAspectFill
-        layer.addSublayer(rear); layer.addSublayer(front)
+        layer.addSublayer(rear); layer.addSublayer(front); layer.addSublayer(gradedLayer)
         front.cornerRadius = 16; front.masksToBounds = true
         status.textColor = .white; status.textAlignment = .center; status.numberOfLines = 0
         addSubview(status)
@@ -1324,6 +1418,11 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
     override func layoutSubviews() {
         super.layoutSubviews()
+        guard bounds.width > 0 && bounds.height > 0 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        gradedLayer.frame = bounds
         let main = swapped ? front : rear, inset = swapped ? rear : front
         main.frame = bounds; main.cornerRadius = 0
         inset.cornerRadius = 16; inset.masksToBounds = true
@@ -1331,15 +1430,36 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         let w = max(1, min(bounds.width * 0.32 * insetScale, min(bounds.width - 24, (bounds.height - 24) / 1.33))), h = w * 1.33
         inset.frame = CGRect(x: min(max(12, bounds.width-w-16+offset.x), max(12,bounds.width-w-12)), y: min(max(12, 100+offset.y), max(12,bounds.height-h-12)), width: w, height: h)
         offset = CGPoint(x: inset.frame.minX - (bounds.width-w-16), y: inset.frame.minY - 100)
+        if split {
+            let edge: CGRectEdge = bounds.width > bounds.height ? .minXEdge : .minYEdge
+            let pair = bounds.divided(atDistance: (edge == .minXEdge ? bounds.width : bounds.height) / 2, from: edge)
+            main.frame = pair.slice; inset.frame = pair.remainder; inset.cornerRadius = 0
+        }
         status.frame = bounds.insetBy(dx: 24, dy: 24)
-        if bounds.width > 0 && bounds.height > 0 { let f = inset.frame; let rect = CGRect(x: f.minX / bounds.width, y: f.minY / bounds.height, width: f.width / bounds.width, height: f.height / bounds.height); let swap = swapped; let aspect = bounds.width / bounds.height; work.async { self.composition = rect; self.frontMain = swap; self.canvasAspect = aspect } }
+        let normalized = CGAffineTransform(scaleX: 1 / bounds.width, y: 1 / bounds.height)
+        let rect = inset.frame.applying(normalized), full = main.frame.applying(normalized)
+        let swap = swapped, aspect = bounds.width / bounds.height
+        let direction = window?.windowScene?.interfaceOrientation ?? .portrait
+        let desired = AVCaptureVideoOrientation(rawValue: direction.rawValue) ?? .portrait
+        work.async {
+            self.composition = rect; self.primary = full; self.frontMain = swap; self.canvasAspect = aspect
+            self.orient(desired)
+        }
+    }
+    private func orient(_ angle: AVCaptureVideoOrientation) {
+        guard configured, orientation != angle else { return }
+        for c in session.connections where c.isVideoOrientationSupported { c.videoOrientation = angle }
+        orientation = angle
+        rearFrame = nil; frontFrame = nil
     }
     @objc private func pan(_ g: UIPanGestureRecognizer) {
+        guard !split else { return }
         if g.state == .began && !(swapped ? rear : front).frame.contains(g.location(in: self)) { g.isEnabled = false; g.isEnabled = true; return }
         let delta = g.translation(in: self); offset.x += delta.x; offset.y += delta.y
         g.setTranslation(.zero, in: self); setNeedsLayout()
     }
     @objc private func resizeInset(_ g: UIPinchGestureRecognizer) {
+        guard !split else { return }
         if g.state == .began {
             guard (swapped ? rear : front).frame.contains(g.location(in: self)) else { g.isEnabled = false; g.isEnabled = true; return }
             pinchBase = insetScale
@@ -1380,7 +1500,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
                 if position == .front && connection.isVideoMirroringSupported { connection.automaticallyAdjustsVideoMirroring = false; connection.isVideoMirrored = true }
             }
             self.session.commitConfiguration()
-            if valid && self.session.hardwareCost <= 1 && self.session.systemPressureCost <= 1 { self.session.startRunning(); if !self.session.isRunning { self.fail() } else { DispatchQueue.main.async { self.bridge?.ready = true } } } else { self.fail() }
+            if valid && self.session.hardwareCost <= 1 && self.session.systemPressureCost <= 1 { self.session.startRunning(); if !self.session.isRunning { self.fail() } else { DispatchQueue.main.async { self.bridge?.ready = true; self.setNeedsLayout() } } } else { self.fail() }
         }
     }
     private func connectAudio() {
@@ -1402,12 +1522,14 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
 }
 struct DualPreview: UIViewRepresentable {
     let bridge: DualCaptureBridge
+    let grade: Recipe
+    let split: Bool
     let onPhoto: (Data) -> Void
     let onMovie: (URL) -> Void
     let onError: (String) -> Void
     let onFailure: () -> Void
     func makeUIView(context: Context) -> DualPreviewView { let v = DualPreviewView(); v.bridge = bridge; bridge.view = v; v.onPhoto = onPhoto; v.onMovie = onMovie; v.onError = onError; v.onFailure = onFailure; v.start(); return v }
-    func updateUIView(_ uiView: DualPreviewView, context: Context) {}
+    func updateUIView(_ uiView: DualPreviewView, context: Context) { uiView.apply(grade, split: split) }
     static func dismantleUIView(_ uiView: DualPreviewView, coordinator: ()) { uiView.stop() }
 }
 final class CameraLevel: ObservableObject {
@@ -1476,6 +1598,7 @@ struct CameraScreen: View {
     @State private var showTutorial = false
     @State private var tutorialPage = 0
     @State private var showPro = false
+    @State private var splitDual = false
     @State private var dual = false
     @State private var dualChanging = false
     @State private var editing = false
@@ -1755,7 +1878,7 @@ struct CameraScreen: View {
                 ScrollView(.horizontal, showsIndicators: false) { HStack {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
-                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(look.rawValue).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dual || dualChanging || !camera.dataVideo || camera.liveEnabled)
+                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(look.rawValue).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dualChanging || (!dual && !camera.dataVideo) || camera.liveEnabled)
                     Menu {
                         if !videoMode && !dual {
                             if camera.canBracket && !camera.liveEnabled {
@@ -1775,9 +1898,19 @@ struct CameraScreen: View {
                         } else {
                             if camera.dataVideo && !dual { Toggle("HEVC · 关闭时使用 H.264", isOn: $camera.hevc) }
                             if !dual {
-                            Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
+                            Menu("帧率") {
+                                Button("自动") { camera.setFrameRate(0) }
+                                ForEach(camera.frameRates, id: \.self) { rate in
+                                    Button { camera.setFrameRate(rate) } label: {
+                                        if camera.frameRate == rate { Label("\(rate) fps", systemImage: "checkmark") }
+                                        else { Text("\(rate) fps") }
+                                    }
+                                }
+                            }
+                            Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
                             }
                         }
+                        if dual { Toggle("双摄并排", isOn: $splitDual) }
                         Button("相册") { showLibrary = true }.disabled(dual)
                         Button("影像手账") { showJournalLibrary = true }
                         Toggle("记录拍摄位置", isOn: $locationEnabled).onChange(of:locationEnabled) { camera.captureLocation.enable($0) }
@@ -1824,9 +1957,10 @@ struct CameraScreen: View {
                 if !camera.message.isEmpty {
                     HStack {
                         Text(camera.message).font(.subheadline)
-                        if camera.message.contains("允许") || camera.message.contains("麦克风") {
+                        if camera.message.contains("允许") || camera.message.contains("麦克风") || camera.message.contains("权限") {
                             Button("设置") { if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) } }
                         }
+                        if !camera.ready && !dual { Button("重试") { camera.start() } }
                         Button { camera.message = "" } label: { Image(systemName: "xmark").frame(width: 44, height: 44) }.accessibilityLabel("关闭提示")
                     }.padding(.leading,12).modifier(FloatingSurface())
                 }
@@ -1857,12 +1991,12 @@ struct CameraScreen: View {
                     FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
                         .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
-                if showPalette && showColorFineTune && !dual {
+                if showPalette && showColorFineTune {
                     if sideControls { Button("返回风格") { showColorFineTune = false } }
                     FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: sideControls)
                         .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
-                if showPalette && !dual && !camera.liveEnabled && !(sideControls && showColorFineTune) {
+                if showPalette && !camera.liveEnabled && !(sideControls && showColorFineTune) {
                 lookPalette
                 }
                 if camera.movieAvailable || dual {
@@ -1877,7 +2011,7 @@ struct CameraScreen: View {
     }
     private var viewfinder: some View {
         GeometryReader { proxy in
-            let size = Framing.fit(proxy.size, ratio: dual ? nil : effectiveRatio)
+            let size = Framing.fit(proxy.size, ratio: dual ? nil : (videoMode ? 9.0 / 16.0 : effectiveRatio))
             ZStack {
                 CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle, controls: camera, switchMode: changeMode)
                     .gesture(MagnificationGesture().onChanged { value in
@@ -1913,7 +2047,7 @@ struct CameraScreen: View {
         ZStack {
             Color.black.ignoresSafeArea()
             viewfinder
-            if dual { DualPreview(bridge: dualCapture, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start(); camera.setVideoMode(videoMode, quality: camera.videoQuality) }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
+            if dual { DualPreview(bridge: dualCapture, grade: Recipe(look: look, strength: strength, tone: tone, chroma: chroma), split: splitDual, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start(); camera.setVideoMode(videoMode, quality: camera.videoQuality) }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
             if animatePrint && !videoMode && scenePhase == .active, let print = camera.development {
                 DevelopmentPreview(frame: print) {
                     if camera.development?.id == print.id { camera.cancelDevelopment() }
@@ -1962,6 +2096,9 @@ struct CameraScreen: View {
             .onChange(of: showHistogram) { camera.setHistogramEnabled($0) }
             .onChange(of: showLevel) { enabled in
                 if enabled && scenePhase == .active { level.start() } else { level.stop() }
+            }
+            .onChange(of: camera.switching) { active in
+                if !active && videoMode && !dual { camera.setVideoMode(true, quality: camera.videoQuality) }
             }
             .onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }
             .onChange(of: dualCapture.recording) { active in recordingStarted = active ? Date() : nil }
