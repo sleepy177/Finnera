@@ -92,3 +92,49 @@ struct CameraMenuStyle: ViewModifier {
         else { content }
     }
 }
+
+/// Only the unobstructed part of the camera screen accepts inset gestures.
+struct DualInput: UIViewRepresentable {
+    @ObservedObject var bridge: DualCaptureBridge
+    func makeUIView(context: Context) -> Surface { Surface(frame: .zero) }
+    func updateUIView(_ view: Surface, context: Context) {
+        view.bridge = bridge
+        view.setNeedsLayout()
+    }
+
+    final class Surface: UIView {
+        weak var bridge: DualCaptureBridge?
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            let drag = UIPanGestureRecognizer(target: self, action: #selector(moveInset(_:)))
+            drag.maximumNumberOfTouches = 1
+            addGestureRecognizer(drag)
+            addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
+            let swap = UITapGestureRecognizer(target: self, action: #selector(exchange))
+            swap.numberOfTapsRequired = 2
+            addGestureRecognizer(swap)
+        }
+        required init?(coder: NSCoder) { nil }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let target = bridge?.view, window != nil, target.window === window else { return }
+            target.setInteractionArea(convert(bounds, to: target))
+        }
+        override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+            guard bounds.contains(point), let target = bridge?.view else { return false }
+            return target.containsInset(convert(point, to: target))
+        }
+        @objc private func moveInset(_ gesture: UIPanGestureRecognizer) {
+            guard gesture.state == .changed else { return }
+            bridge?.view?.moveInset(gesture.translation(in: self))
+            gesture.setTranslation(.zero, in: self)
+        }
+        @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
+            guard gesture.state == .changed else { return }
+            bridge?.view?.resizeInset(gesture.scale)
+            gesture.scale = 1
+        }
+        @objc private func exchange() { bridge?.view?.swapCameras() }
+    }
+}

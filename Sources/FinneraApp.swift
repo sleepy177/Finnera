@@ -740,7 +740,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 try d.lockForConfiguration()
                 defer { d.unlockForConfiguration() }
                 if d.isRampingVideoZoom { d.cancelVideoZoomRamp() }
-                let factor = min(max(target * self.zoomScale, d.minAvailableVideoZoomFactor), d.maxAvailableVideoZoomFactor)
+                let factor = LensZoom.factor(target, scale: self.zoomScale, minimum: d.minAvailableVideoZoomFactor, maximum: d.maxAvailableVideoZoomFactor)
                 if animated { d.ramp(toVideoZoomFactor: factor, withRate: 6) }
                 else { d.videoZoomFactor = factor }
                 if !animated {
@@ -1494,9 +1494,20 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     private var configured = false
     private var swapped = false
     var onFailure: (() -> Void)?
-    private var offset = CGPoint.zero
+    private var insetAnchor = CGPoint(x: 1, y: 0)
     private var insetScale: CGFloat = 1
-    private var pinchBase: CGFloat = 1
+    private var interactionArea = CGRect.zero
+
+    func setInteractionArea(_ area: CGRect) {
+        guard area.width > 0, area.height > 0, area != interactionArea else { return }
+        interactionArea = area
+        setNeedsLayout()
+    }
+    private var insetBounds: CGRect {
+        let available = interactionArea.intersection(bounds)
+        if available.isEmpty { return bounds.inset(by: safeAreaInsets) }
+        return available.insetBy(dx: min(4, available.width / 4), dy: min(4, available.height / 4))
+    }
     override init(frame: CGRect) {
         super.init(frame: frame)
         rear.videoGravity = .resizeAspectFill; front.videoGravity = .resizeAspectFill
@@ -1505,9 +1516,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         status.text = NSLocalizedString("正在连接双摄…", comment: "")
         status.textColor = .white; status.textAlignment = .center; status.numberOfLines = 0
         addSubview(status)
-        addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan(_:))))
-        addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(resizeInset(_:))))
-        let tap = UITapGestureRecognizer(target: self, action: #selector(swap(_:))); tap.numberOfTapsRequired = 2; addGestureRecognizer(tap)
+        isUserInteractionEnabled = false
     }
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
     override func layoutSubviews() {
@@ -1521,9 +1530,8 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         main.frame = bounds; main.cornerRadius = 0
         inset.cornerRadius = 16; inset.masksToBounds = true
         layer.insertSublayer(inset, above: main)
-        let w = max(1, min(bounds.width * 0.32 * insetScale, min(bounds.width - 24, (bounds.height - 24) / 1.33))), h = w * 1.33
-        inset.frame = CGRect(x: min(max(12, bounds.width-w-16+offset.x), max(12,bounds.width-w-12)), y: min(max(12, 100+offset.y), max(12,bounds.height-h-12)), width: w, height: h)
-        offset = CGPoint(x: inset.frame.minX - (bounds.width-w-16), y: inset.frame.minY - 100)
+        inset.frame = Framing.inset(in: insetBounds, anchor: insetAnchor, scale: insetScale,
+                                    landscape: bounds.width > bounds.height)
         if split {
             let edge: CGRectEdge = bounds.width > bounds.height ? .minXEdge : .minYEdge
             let pair = bounds.divided(atDistance: (edge == .minXEdge ? bounds.width : bounds.height) / 2, from: edge)
@@ -1547,23 +1555,22 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
         rearFrame = nil; frontFrame = nil
         rearTime = CACurrentMediaTime(); frontTime = rearTime
     }
-    @objc private func pan(_ g: UIPanGestureRecognizer) {
-        guard !split else { return }
-        if g.state == .began && !(swapped ? rear : front).frame.contains(g.location(in: self)) { g.isEnabled = false; g.isEnabled = true; return }
-        let delta = g.translation(in: self); offset.x += delta.x; offset.y += delta.y
-        g.setTranslation(.zero, in: self); setNeedsLayout()
+    func containsInset(_ point: CGPoint) -> Bool {
+        (swapped ? rear : front).frame.contains(point)
     }
-    @objc private func resizeInset(_ g: UIPinchGestureRecognizer) {
+    func moveInset(_ delta: CGPoint) {
         guard !split else { return }
-        if g.state == .began {
-            guard (swapped ? rear : front).frame.contains(g.location(in: self)) else { g.isEnabled = false; g.isEnabled = true; return }
-            pinchBase = insetScale
-        }
-        if g.state == .changed { insetScale = min(1.8, max(0.65, pinchBase * g.scale)); setNeedsLayout() }
+        let frame = (swapped ? rear : front).frame
+        let dx = insetBounds.width - frame.width
+        let dy = insetBounds.height - frame.height
+        if dx > 0 { insetAnchor.x = max(0, min(1, insetAnchor.x + delta.x / dx)) }
+        if dy > 0 { insetAnchor.y = max(0, min(1, insetAnchor.y + delta.y / dy)) }
+        setNeedsLayout()
     }
-    @objc private func swap(_ g: UITapGestureRecognizer) {
-        guard (swapped ? rear : front).frame.contains(g.location(in: self)) else { return }
-        swapCameras()
+    func resizeInset(_ factor: CGFloat) {
+        guard !split else { return }
+        insetScale = max(0.65, min(1.8, insetScale * factor))
+        setNeedsLayout()
     }
     func swapCameras() {
         swapped.toggle(); setNeedsLayout()
@@ -2003,23 +2010,27 @@ struct CameraScreen: View {
     }
 
     private var zoomStops: some View {
-                HStack(spacing: 0) {
+                let nearest = LensZoom.nearest(camera.zoom, stops: camera.stops)
+                return HStack(spacing: 0) {
                     ForEach(camera.stops, id: \.self) { mark in
                         Button { camera.setZoom(mark, animated: true) } label: {
-                            let active = abs(log(camera.zoom / mark)) < 0.06
-                            Text(String(format: "%g×", Double(mark)))
+                            let active = nearest == mark
+                            let number = active ? camera.zoom : mark
+                            Text(Double(number).formatted(.number.precision(.fractionLength(0...1))) + "×")
                                 .font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
                                 .foregroundColor(active ? .yellow : .white)
                                 .frame(width: 44, height: 44)
                                 .background { if active { Circle().fill(.black.opacity(0.42)).padding(4) } }
                                 .contentShape(Rectangle())
                         }.buttonStyle(.plain)
+                        .accessibilityLabel(Double(mark).formatted(.number.precision(.fractionLength(0...1))) + "×")
+                        .accessibilityAddTraits(nearest == mark ? .isSelected : [])
                         .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
                             withAnimation(motion) { showPro = false; showPalette = false; showDial = true }
                         })
                     }
                     Button { withAnimation(motion) { showPro = false; showPalette = false; showDial.toggle() } } label: {
-                        Image(systemName: "dial.min").frame(width: 44, height: 44)
+                        Image(systemName: showDial ? "xmark" : "dial.min").frame(width: 44, height: 44).contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("变焦刻度盘")
                 }.padding(.horizontal, 2).modifier(FloatingSurface())
     }
@@ -2107,7 +2118,6 @@ struct CameraScreen: View {
                             Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
                             }
                         }
-                        if dual { Toggle("双摄并排", isOn: $splitDual) }
                         if subjectAvailable && !dual && camera.dataVideo {
                             Toggle("外屏取景", isOn: $subjectEnabled)
                         }
@@ -2126,29 +2136,31 @@ struct CameraScreen: View {
     }
 
     private func toggleDual() {
-                            guard !dualChanging, !camera.busy, !camera.recording, !dualCapture.recording, !dualCapture.busy else { return }
-                            if dual { leaveDual() }
-                            else {
-                                dualChanging = true
-                                camera.message = ""; camera.liveEnabled = false; cancelCountdown()
-                                withAnimation(motion) { showPro = false; showPalette = false; showDial = false }
-                                camera.stop {
-                                    guard dualChanging else { return }
-                                    dualChanging = false
-                                    if scenePhase == .active { withAnimation(motion) { dual = true } }
-                                }
-                            }
+        guard !dualChanging, !camera.busy, !camera.recording, !dualCapture.recording, !dualCapture.busy else { return }
+        if dual { leaveDual() }
+        else {
+            dualChanging = true
+            camera.message = ""; camera.liveEnabled = false; cancelCountdown()
+            withAnimation(motion) { showPro = false; showPalette = false; showDial = false }
+            camera.stop {
+                guard dualChanging else { return }
+                dualChanging = false
+                if scenePhase == .active { withAnimation(motion) { dual = true } }
+            }
+        }
     }
 
     private var topControls: some View {
         HStack(spacing: 8) {
-            Button { showBodies = true } label: {
-                Text(bodyStyle.rawValue).font(.system(size: 14, weight: .semibold, design: .rounded))
-                    .frame(width: 44, height: 44).contentShape(Rectangle())
-            }.modifier(CameraTool()).accessibilityLabel("选择相机").disabled(recordingActive || changing || dual)
+            if !dual {
+                Button { showBodies = true } label: {
+                    Text(bodyStyle.rawValue).font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.modifier(CameraTool()).accessibilityLabel("选择相机").disabled(recordingActive || changing || dual)
+            }
             if dual {
-                Button { splitDual.toggle() } label: { toolIcon(splitDual ? "rectangle.inset.filled" : "rectangle.split.2x1") }
-                    .modifier(CameraTool(selected: splitDual)).accessibilityLabel("双摄并排")
+                Text("双摄").font(.subheadline.weight(.semibold)).padding(.horizontal, 12).frame(height: 44)
+                    .modifier(FloatingSurface())
             } else if videoMode && camera.activeDevice?.hasTorch == true {
                 Button { camera.setTorch(!camera.torch) } label: { toolIcon(camera.torch ? "flashlight.on.fill" : "flashlight.off.fill") }
                     .modifier(CameraTool(selected: camera.torch)).accessibilityLabel("补光灯")
@@ -2186,10 +2198,15 @@ struct CameraScreen: View {
 
     private var modeBar: some View {
         HStack(spacing: 4) {
-            Button {
-                withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() }
-            } label: { toolIcon(showPro ? "xmark" : "slider.horizontal.3") }
-                .modifier(CameraTool(selected: showPro)).accessibilityLabel("专业参数").disabled(dual || dualChanging)
+            if dual {
+                Button { splitDual.toggle() } label: { toolIcon(splitDual ? "rectangle.inset.filled" : "rectangle.split.2x1") }
+                    .modifier(CameraTool(selected: splitDual)).accessibilityLabel("双摄并排")
+            } else {
+                Button {
+                    withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() }
+                } label: { toolIcon(showPro ? "xmark" : "slider.horizontal.3") }
+                    .modifier(CameraTool(selected: showPro)).accessibilityLabel("专业参数").disabled(dual || dualChanging)
+            }
             Spacer(minLength: 0)
             if camera.movieAvailable || dual { modePicker }
             Spacer(minLength: 0)
@@ -2250,18 +2267,17 @@ struct CameraScreen: View {
                         }
                     }.frame(height: 48, alignment: .bottom).padding(8).background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 12)).frame(maxWidth: .infinity, alignment: .leading).accessibilityLabel("实时亮度直方图")
                 }
-                if dual {
-                    Spacer(minLength: 0)
-                } else {
-                    Spacer(minLength: 0).frame(maxWidth: .infinity)
-                        .overlay { ViewfinderInput(camera: camera, changeMode: changeMode) }
-                }
+                Spacer(minLength: 0).frame(maxWidth: .infinity)
+                    .overlay {
+                        if dual { DualInput(bridge: dualCapture) }
+                        else { ViewfinderInput(camera: camera, changeMode: changeMode) }
+                    }
                 captureStatus
                 draftActions
                 if showDial {
                 zoomDial
                 }
-                if !dual && !showPro && !showPalette { zoomStops }
+                if !dual && !showPro && !showPalette && camera.maxZoom > camera.minZoom { zoomStops }
                 if showPro {
                     FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
@@ -2319,7 +2335,7 @@ struct CameraScreen: View {
             if !dual { viewfinder }
             if dual { DualPreview(bridge: dualCapture, grade: Recipe(look: look, strength: strength, tone: tone, chroma: chroma), split: splitDual, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: {
                 if !dualChanging { leaveDual() }
-            }).ignoresSafeArea().transition(.opacity) }
+            }).ignoresSafeArea().allowsHitTesting(false).transition(.opacity) }
             if animatePrint && !videoMode && scenePhase == .active, let print = camera.development {
                 DevelopmentPreview(frame: print) {
                     if camera.development?.id == print.id { camera.cancelDevelopment() }
@@ -2403,6 +2419,7 @@ struct CameraScreen: View {
                 if enabled && scenePhase == .active { level.start() } else { level.stop() }
             }
             .onChange(of: camera.switching) { active in
+                if active { showDial = false }
                 if !active && videoMode && !dual { camera.setVideoMode(true, quality: camera.videoQuality) }
             }
             .onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }

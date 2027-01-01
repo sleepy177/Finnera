@@ -56,3 +56,27 @@ let duration = try await asset.load(.duration)
 assert(size == CGSize(width: 320, height: 240))
 assert(duration.seconds > 0 && duration.seconds < 0.7)
 print("Native H.264 and pause check passed", duration.seconds)
+
+for area in [CGRect(x: 12, y: 108, width: 369, height: 478),
+             CGRect(x: 58, y: 65, width: 605, height: 144),
+             CGRect(x: 16, y: 115, width: 288, height: 72)] {
+    for scale: CGFloat in [0.65, 1, 1.8] {
+        for anchor in [CGPoint.zero, CGPoint(x: 1, y: 1), CGPoint(x: -0.1, y: 1.2)] {
+            let inset = Framing.inset(in: area, anchor: anchor, scale: scale, landscape: area.width > area.height)
+            assert(area.insetBy(dx: -0.001, dy: -0.001).contains(inset))
+            assert(inset.width > 0 && inset.height > 0)
+        }
+    }
+}
+print("Dual inset bounds checks passed")
+
+let zoomStops: [CGFloat] = [0.5, 1, 2, 4]
+for stop in zoomStops {
+    let hardware = LensZoom.factor(stop, scale: 2, minimum: 1, maximum: 12)
+    assert(hardware == stop * 2)
+    assert(LensZoom.nearest(stop, stops: zoomStops) == stop)
+}
+assert(LensZoom.factor(0.5, scale: 1, minimum: 1, maximum: 3) == 1)
+assert(LensZoom.factor(8, scale: 2, minimum: 1, maximum: 9) == 9)
+assert(LensZoom.nearest(2.3, stops: zoomStops) == 2)
+print("Wide-relative zoom checks passed")

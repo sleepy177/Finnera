@@ -24,3 +24,29 @@ enum Framing {
                       width: size.width, height: size.height)
     }
 }
+
+extension Framing {
+    /// PiP positions are fractions of the available travel, not screen points.
+    static func inset(in area: CGRect, anchor: CGPoint, scale: CGFloat, landscape: Bool) -> CGRect {
+        guard area.width > 0, area.height > 0 else { return .zero }
+        let aspect: CGFloat = landscape ? 4 / 3 : 3 / 4
+        let preferred = max(96, min(182, area.width * 0.32)) * scale
+        let width = min(area.width, area.height * aspect, preferred)
+        let height = width / aspect
+        let x = area.minX + (area.width - width) * min(1, max(0, anchor.x))
+        let y = area.minY + (area.height - height) * min(1, max(0, anchor.y))
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+}
+
+/// Limits are reported in hardware units, while the controls use wide = 1×.
+enum LensZoom {
+    static func factor(_ requested: CGFloat, scale: CGFloat, minimum: CGFloat, maximum: CGFloat) -> CGFloat {
+        min(max(requested * scale, minimum), maximum)
+    }
+
+    static func nearest(_ value: CGFloat, stops: [CGFloat]) -> CGFloat? {
+        guard value > 0 else { return nil }
+        return stops.filter { $0 > 0 }.min { abs(log(value / $0)) < abs(log(value / $1)) }
+    }
+}
