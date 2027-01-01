@@ -261,13 +261,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
         }
     }
     func focusAt(_ point: CGPoint) {
+        let manual = manualExposure
         adjustDevice { d in
             if d.isFocusPointOfInterestSupported && d.isFocusModeSupported(.autoFocus) { d.focusPointOfInterest = point; d.focusMode = .autoFocus }
-            if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) && !self.manualExposure { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure }
+            if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) && !manual { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure }
         }
     }
     func save() {
-        guard let data = photo, !busy else { return }
+        guard let data = photo, unsaved, !busy else { return }
         busy = true
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -563,7 +564,7 @@ struct CameraScreen: View {
                     }
                     if camera.photo != nil {
                         Button { camera.save() } label: { Image(systemName: "square.and.arrow.down") }
-                            .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy)
+                            .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy || !camera.unsaved)
                     }
                 }.padding(8) }
                 Spacer()
@@ -696,12 +697,12 @@ struct CameraScreen: View {
                     Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: .infinity)
                 }
                 HStack {
-                    Button("删除", role: .destructive) { confirmDiscard = true }
+                    Button("删除", role: .destructive) { confirmDiscard = true }.disabled(camera.busy)
                     Spacer()
                     Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
                 }.padding()
             }.confirmationDialog("放弃这张照片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
-                Button("删除照片", role: .destructive) { camera.discard(); showPhoto = false }
+                Button("删除照片", role: .destructive) { guard !camera.busy else { return }; camera.discard(); showPhoto = false }
                 Button("取消", role: .cancel) {}
             }
         }.sheet(isPresented: $showBodies) {
