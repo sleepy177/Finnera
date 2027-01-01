@@ -2898,47 +2898,70 @@ private struct FinneraColorFineTune: View {
     @Binding var chroma: Double
     @Binding var strength: Double
     let compact: Bool
-    private var valueLabel: String {
-        let t = Int(tone * 100.0)
-        let c = Int(chroma * 100.0)
-        return "影调 \(t)  色彩 \(c)"
-    }
+    @State private var textureTab = false
     var body: some View {
-                    VStack(spacing: 8) {
-                        HStack {
-                            Text(valueLabel).font(.caption.monospacedDigit())
-                            Spacer()
-                            Button { tone = 0; chroma = 0; strength = 1 } label: { Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44) }.accessibilityLabel("重置调色")
-                        }
-                        GeometryReader { geo in
-                            let w = geo.size.width
-                            let h = geo.size.height
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 16).fill(LinearGradient(colors: [.gray, .black], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                Path { p in
-                                    for row in 1..<12 {
-                                        for col in 1..<12 {
-                                            let x = w * CGFloat(col) / 12
-                                            let y = h * CGFloat(row) / 12
-                                            p.addEllipse(in: CGRect(x: x - 0.65, y: y - 0.65, width: 1.3, height: 1.3))
-                                        }
+        VStack(spacing: 10) {
+            HStack(spacing: 0) {
+                ForEach([false, true], id: \.self) { texture in
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { textureTab = texture }
+                    } label: {
+                        Text(texture ? "强度" : "调色盘")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity).frame(height: 36)
+                            .background { if textureTab == texture { Capsule().fill(.white.opacity(0.16)) } }
+                    }.buttonStyle(.plain)
+                }
+            }.padding(3).background(.black.opacity(0.4), in: Capsule())
+            HStack(spacing: 16) {
+                if textureTab {
+                    VStack(spacing: 12) {
+                        Text("风格强度").font(.caption)
+                        Text("\(Int(strength * 100))").font(.title2.monospacedDigit())
+                        Slider(value: $strength, in: 0...1).tint(.white).accessibilityLabel("风格强度")
+                    }.frame(height: 110)
+                } else {
+                    GeometryReader { geo in
+                        let w = geo.size.width
+                        let h = geo.size.height
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12).fill(
+                                LinearGradient(colors: [Color(red: 0.88, green: 0.79, blue: 0.67), Color(white: 0.48), Color(red: 0.16, green: 0.19, blue: 0.25)], startPoint: .topTrailing, endPoint: .bottomLeading))
+                            Path { p in
+                                for row in 1..<12 {
+                                    for col in 1..<12 {
+                                        let x = w * CGFloat(col) / 12
+                                        let y = h * CGFloat(row) / 12
+                                        p.addEllipse(in: CGRect(x: x - 0.7, y: y - 0.7, width: 1.4, height: 1.4))
                                     }
-                                }.fill(.white.opacity(0.32))
-                                Circle().fill(.white).frame(width: 12, height: 12)
-                                    .position(x: 10 + (w - 20) * CGFloat((chroma + 1) / 2), y: 10 + (h - 20) * CGFloat((1 - tone) / 2))
-                            }.clipShape(RoundedRectangle(cornerRadius: 16))
-                            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                                let usableWidth: CGFloat = max(1.0, w - 20.0)
-                                let usableHeight: CGFloat = max(1.0, h - 20.0)
-                                let normalizedX: Double = Double((v.location.x - 10.0) / usableWidth)
-                                let normalizedY: Double = Double((v.location.y - 10.0) / usableHeight)
-                                chroma = min(1.0, max(-1.0, normalizedX * 2.0 - 1.0))
-                                tone = min(1.0, max(-1.0, 1.0 - normalizedY * 2.0))
-                            })
-                        }.frame(width: compact ? 92 : 110, height: compact ? 92 : 110)
-                        Slider(value: $strength, in: 0...1).accessibilityLabel("风格强度")
-                    }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
-                    
+                                }
+                            }.fill(.white.opacity(0.48))
+                            Circle().fill(.white).frame(width: 11, height: 11)
+                                .overlay(Circle().strokeBorder(.black.opacity(0.35), lineWidth: 1))
+                                .position(x: 8 + (w - 16) * CGFloat((chroma + 1) / 2), y: 8 + (h - 16) * CGFloat((1 - tone) / 2))
+                        }.clipShape(RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
+                        .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                            chroma = min(1, max(-1, Double((v.location.x - 8) / max(1, w - 16)) * 2 - 1))
+                            tone = min(1, max(-1, 1 - Double((v.location.y - 8) / max(1, h - 16)) * 2))
+                        })
+                        .accessibilityLabel("影调与色彩调色盘")
+                    }.frame(width: 110, height: 110)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("影调").font(.caption).foregroundStyle(.secondary)
+                        Text(String(format: "%+d", Int(tone * 100))).font(.headline.monospacedDigit())
+                        Text("色彩").font(.caption).foregroundStyle(.secondary)
+                        Text(String(format: "%+d", Int(chroma * 100))).font(.headline.monospacedDigit())
+                    }
+                    Spacer(minLength: 0)
+                }
+                Button { tone = 0; chroma = 0; strength = 1 } label: {
+                    Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44)
+                }.buttonStyle(.plain).accessibilityLabel("重置调色")
+            }
+        }.padding(12).frame(maxWidth: 340)
+        .background(Color(white: 0.12), in: RoundedRectangle(cornerRadius: 22))
+        .foregroundColor(.white)
     }
 }
 
