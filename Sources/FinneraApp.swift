@@ -46,6 +46,35 @@ enum Look: String, CaseIterable {
             temp.targetNeutral = CIVector(x: 6500 + CGFloat(amount) * (self == .cool || self == .ccd ? 900 : -900), y: 0)
             result = temp.outputImage ?? result
         }
+        if self == .film || self == .ccd || self == .negative {
+            let response = CIFilter.toneCurve()
+            response.inputImage = result
+            let a = CGFloat(amount)
+            response.point0 = CGPoint(x: 0, y: (self == .ccd ? 0.005 : 0.035) * a)
+            response.point1 = CGPoint(x: 0.25, y: 0.25 + (self == .ccd ? -0.035 : 0.015) * a)
+            response.point2 = CGPoint(x: 0.5, y: 0.5 + 0.015 * a)
+            response.point3 = CGPoint(x: 0.75, y: 0.75 + (self == .ccd ? 0.045 : 0.02) * a)
+            response.point4 = CGPoint(x: 1, y: 1 - (self == .ccd ? 0.005 : 0.045) * a)
+            result = response.outputImage ?? result
+            let matrix = CIFilter.colorMatrix()
+            matrix.inputImage = result
+            matrix.rVector = CIVector(x: 1 + 0.035 * a, y: -0.015 * a, z: 0, w: 0)
+            matrix.gVector = CIVector(x: 0, y: 1 - 0.015 * a, z: 0.012 * a, w: 0)
+            matrix.bVector = CIVector(x: 0.015 * a, y: 0, z: 1 - 0.025 * a, w: 0)
+            result = matrix.outputImage ?? result
+        }
+        if self == .portrait || self == .soft {
+            let smooth = result.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": 0.015 * amount, "inputSharpness": 0.55])
+            let skin = result.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0),
+                "inputAVector": CIVector(x: 1.8, y: -0.7, z: -1.1, w: 0),
+                "inputBiasVector": CIVector(x: 0, y: 0, z: 0, w: 0)
+            ]).applyingFilter("CIColorClamp")
+            let masked = smooth.applyingFilter("CIBlendWithAlphaMask", parameters: [kCIInputBackgroundImageKey: result, kCIInputMaskImageKey: skin])
+            result = masked.cropped(to: extent)
+        }
         if self == .film || self == .soft {
             let bloom = CIFilter.bloom()
             bloom.inputImage = result.clampedToExtent()
@@ -641,7 +670,7 @@ enum CameraBody: String, CaseIterable {
         switch self { case .modern: return "原生"; case .digital: return "千禧 CCD"; case .analog: return "35mm 胶片"; case .portrait: return "柔光人像" }
     }
     var look: Look {
-        switch self { case .modern: return .natural; case .digital: return .ccd; case .analog: return .film; case .portrait: return .soft }
+        switch self { case .modern: return .natural; case .digital: return .ccd; case .analog: return .film; case .portrait: return .portrait }
     }
     var accent: Color {
         switch self { case .modern: return .white; case .digital: return .cyan; case .analog: return .orange; case .portrait: return .pink }
