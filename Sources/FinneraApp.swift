@@ -2461,7 +2461,62 @@ struct CameraScreen: View {
             }
         }
     }
+    private var retroCamera: some View {
+        GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
+            let silver = bodyStyle == .digital
+            let metal = silver ? Color(white: 0.68) : Color(red: 0.14, green: 0.22, blue: 0.35)
+            AnyCameraStack(vertical: !landscape) {
+                VStack(spacing: 8) {
+                    HStack {
+                        Text(bodyStyle.rawValue).font(.headline.monospaced())
+                        Spacer()
+                        Button { showBodies = true } label: { Image(systemName: "camera.aperture").frame(width: 44, height: 44) }
+                            .disabled(recordingActive || changing)
+                    }
+                    ZStack {
+                        captureSurface
+                        ViewfinderInput(camera: camera, changeMode: changeMode)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .padding(6)
+                    .background(.black, in: RoundedRectangle(cornerRadius: 15))
+                    HStack {
+                        Text(bodyStyle.title).font(.caption.monospaced())
+                        Spacer()
+                        Text(videoMode ? "REC" : "PHOTO").font(.caption.monospaced())
+                    }
+                }
+                VStack(spacing: 8) {
+                    captureStatus
+                    draftActions
+                    if showPalette {
+                        if showColorFineTune {
+                            Button("返回风格") { showColorFineTune = false }
+                            FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: true)
+                        } else { lookPalette }
+                    }
+                    if showPro { FinneraProPanel(camera: camera, compact: true, close: { showPro = false }) }
+                    HStack(spacing: 12) {
+                        Button { showPalette = false; showPro.toggle() } label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }
+                        Button { camera.setZoom(max(camera.minZoom, camera.zoom / 1.25), animated: true) } label: { Image(systemName: "minus.magnifyingglass").frame(width: 44, height: 44) }
+                        Button { camera.setZoom(min(camera.maxZoom, camera.zoom * 1.25), animated: true) } label: { Image(systemName: "plus.magnifyingglass").frame(width: 44, height: 44) }
+                        Button { showPro = false; showPalette.toggle(); showColorFineTune = false } label: { Image(systemName: "camera.filters").frame(width: 44, height: 44) }
+                    }.buttonStyle(.bordered)
+                    modePicker
+                    captureDock(vertical: false)
+                }.frame(maxWidth: landscape ? 300 : .infinity)
+            }
+            .padding(16)
+            .background(LinearGradient(colors: [metal, metal.opacity(0.65), .black], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 30))
+            .padding(8)
+            .foregroundColor(.white)
+        }.background(Color.black.ignoresSafeArea())
+    }
     @ViewBuilder private var cameraLayers: some View {
+        if bodyStyle != .modern && !dual { retroCamera } else {
 #if FINNERA_DUO_SDK
         if #available(iOS 27.1, *) {
             ArrangementView {
@@ -2489,6 +2544,7 @@ struct CameraScreen: View {
 #else
         captureSurface.overlay { controlOverlay }
 #endif
+        }
     }
     private var presentedCamera: some View {
         cameraLayers
