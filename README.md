@@ -9,6 +9,14 @@ Native iPhone camera for iOS 17 and later. The Device IPA workflow generates the
 - Tap to meter, hold for single-shot AF/AE, drag vertically to adjust EV, swipe horizontally to change modes and pinch to zoom. Pro controls include preview-only peaking and clipping, Vision-based face smoothing and software background blur.
 - The editor works from the original or the fused master. Re-editable settings persist with the pending draft. Saving to Photos clears that draft. Journal entries are separate local files. Search the text including #tags. Close the editor to save, or use Save Draft. Cloud sync is unavailable in this unsigned configuration.
 
+## Journals
+
+Open 手帐 beside the shooting modes for a freeform board. Tap the title to browse drafts or create a new one. Search includes text objects and #tags. Use the top-right menu to rename, save an empty draft or export a flattened copy to Photos. Export includes objects beyond the viewport and PencilKit strokes on black, with a 4096 px long-edge limit. The editing grid and handles are omitted. The zoom menu recenters content or returns to the origin.
+
+The separate 影像手账 editor in photo review and settings keeps the existing collage format. Saved Finnera captures also have local App 内照片 copies. Deleting a board leaves those copies and Photos assets intact.
+
+Run the portable board checks with `swiftc Sources/JournalBoardModel.swift Tests/JournalBoardTests.swift -o journal-tests && ./journal-tests`. On a device, reopen legacy drafts, pan and pinch while drawing, edit multiline text, undo across strokes and photos, and compare rotated crops and ink against the exported copy. Check permission denial and a failed save before switching boards.
+
 ## Camera controls to check on an iPhone
 
 - Tap each lens stop, long-press for the dial, then pinch on the central image. Only touches inside the free viewfinder should meter. Repeat with XPan, the pro panel and both landscape orientations. Verify the camera selector, flash, Live Photo, dual and settings controls fit across the top at 320 pt. Pro and styles flank the shooting modes.

@@ -565,8 +565,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     return
                 }
                 guard let connection = self.movieOutput.connection(with: .video), connection.isActive else { DispatchQueue.main.async { self.busy = false; self.message = "录像连接不可用" }; return }
-                if #available(iOS 17.0, *), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
-                else if connection.isVideoOrientationSupported { connection.videoOrientation = self.legacyOrientation }
+                if connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
+                else if connection.isVideoRotationAngleSupported(90) { connection.videoRotationAngle = 90 }
                 self.movieOutput.startRecording(to: url, recordingDelegate: self)
             }
         }
@@ -723,7 +723,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
 #endif
     private func configurePreviewConnection() {
         guard let c = videoOutput.connection(with: .video) else { return }
-        if c.isVideoOrientationSupported { c.videoOrientation = legacyOrientation }
+        if c.isVideoRotationAngleSupported(previewAngle) { c.videoRotationAngle = previewAngle }
         if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = mirrorCapture }
     }
     private var input: AVCaptureDeviceInput?
@@ -783,14 +783,15 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var activeDevice: AVCaptureDevice?
     private var captureAngle: CGFloat = 90
     func updateCaptureAngle(_ angle: CGFloat) { queue.async { self.captureAngle = angle } }
-    private var legacyOrientation: AVCaptureVideoOrientation = .portrait
-    func updatePreviewAngle(_ angle: CGFloat) { queue.async {
-        if #unavailable(iOS 17.0) {
-            self.legacyOrientation = angle == 0 ? .landscapeRight : angle == 180 ? .landscapeLeft : angle == 270 ? .portraitUpsideDown : .portrait
-            if let c = self.videoOutput.connection(with: .video), c.isVideoOrientationSupported { c.videoOrientation = self.legacyOrientation }
+    private var previewAngle: CGFloat = 90
+    func updatePreviewAngle(_ angle: CGFloat) {
+        queue.async {
+            self.previewAngle = angle
+            if let connection = self.videoOutput.connection(with: .video), connection.isVideoRotationAngleSupported(angle) {
+                connection.videoRotationAngle = angle
+            }
         }
-        if #available(iOS 17.0, *), let c = self.videoOutput.connection(with: .video), c.isVideoRotationAngleSupported(angle) { c.videoRotationAngle = angle }
-    } }
+    }
     @Published var switching = false
     @Published var original: Data?
     @Published var flash = false
@@ -1078,15 +1079,20 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let useLive = liveEnabled
         let settingsSnapshot = Recipe(look: look, strength: strength, tone: tone, chroma: chroma, ratio: ratio, portrait: portrait)
         if useLive && AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            busy = false
-            AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async { self.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: ratio) } }; return
+            AVCaptureDevice.requestAccess(for: .audio) { _ in
+                DispatchQueue.main.async {
+                    self.busy = false
+                    guard self.ready else { return }
+                    self.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: ratio, series: series)
+                }
+            }
+            return
         }
         queue.async {
             guard self.wantsRunning, self.session.isRunning, self.output.connection(with: .video)?.isActive == true else { DispatchQueue.main.async { self.busy = false; self.message = "相机尚未准备就绪" }; return }
             self.captureRecipe = settingsSnapshot
-            if #available(iOS 17.0, *), let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
             if let c = self.output.connection(with: .video) {
-                if #unavailable(iOS 17.0), c.isVideoOrientationSupported { c.videoOrientation = self.legacyOrientation }
+                if c.isVideoRotationAngleSupported(self.captureAngle) { c.videoRotationAngle = self.captureAngle }
                 if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = self.mirrorCapture }
             }
             let settings: AVCapturePhotoSettings
@@ -1395,17 +1401,7 @@ struct CameraPreview: UIViewRepresentable {
 #if FINNERA_DUO_SDK
         if !context.coordinator.facing.isEmpty { context.coordinator.mirror(view) }
 #endif
-        if #unavailable(iOS 17.0), let orientation = view.window?.windowScene?.interfaceOrientation, orientation != .unknown,
-           let c = view.preview.connection, c.isVideoOrientationSupported {
-            let angle: CGFloat = orientation == .landscapeLeft ? 180 : orientation == .landscapeRight ? 0 : orientation == .portraitUpsideDown ? 270 : 90
-            let desired = AVCaptureVideoOrientation(rawValue: orientation.rawValue) ?? .portrait
-            if c.videoOrientation != desired || context.coordinator.monitoredDevice !== device {
-                context.coordinator.monitoredDevice = device
-                c.videoOrientation = desired
-                onPreviewRotation(angle)
-            }
-        }
-        if #available(iOS 17.0, *), let device = device, context.coordinator.monitoredDevice !== device {
+        if let device, context.coordinator.monitoredDevice !== device {
             let c = context.coordinator
             c.monitoredDevice = device
             c.observations.removeAll()
@@ -1604,24 +1600,11 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     // Display the exact two capture streams, avoiding extra preview connections.
     private let rear = AVSampleBufferDisplayLayer()
     private let front = AVSampleBufferDisplayLayer()
-    private let rearDelivery = DispatchSemaphore(value: 1)
-    private let frontDelivery = DispatchSemaphore(value: 1)
 
     private func display(_ sample: CMSampleBuffer, rearCamera: Bool) {
-        let target = rearCamera ? rear : front
-        if #available(iOS 17, *) {
-            let renderer = target.sampleBufferRenderer
-            if renderer.status == .failed { renderer.flush() }
-            if renderer.isReadyForMoreMediaData { renderer.enqueue(sample) }
-        } else {
-            let slot = rearCamera ? rearDelivery : frontDelivery
-            guard slot.wait(timeout: .now()) == .success else { return }
-            DispatchQueue.main.async {
-                defer { slot.signal() }
-                if target.status == .failed { target.flush() }
-                if target.isReadyForMoreMediaData { target.enqueue(sample) }
-            }
-        }
+        let renderer = (rearCamera ? rear : front).sampleBufferRenderer
+        if renderer.status == .failed { renderer.flush() }
+        if renderer.isReadyForMoreMediaData { renderer.enqueue(sample) }
     }
     private let status = UILabel()
     private var rearTime = 0.0, frontTime = 0.0

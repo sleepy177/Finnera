@@ -69,7 +69,7 @@ struct JournalEditor: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Button("关闭") { if invalidDraft || saveDraft() { dismiss() } }
+                Button("关闭") { if invalidDraft || saveDraft() { dismiss() } }.disabled(saving)
                 Spacer()
                 Text("影像手账").font(.headline)
                 Spacer()
@@ -96,9 +96,8 @@ struct JournalEditor: View {
                     }
                 }.frame(width:w,height:h).clipped().coordinateSpace(name:"journal")
                  .frame(maxWidth:.infinity,maxHeight:.infinity)
-                 .onAppear { board = CGSize(width:w,height:h); if !restoredDraft && startsBlank { blankPrimary = true; paper = true; ink = .black; restoredDraft = true }; updateInk(); if resumeDraft && !restoredDraft { restoredDraft = true; loadDraft() } }
-                 .onChange(of: w) { _ in board = CGSize(width:w,height:h) }
-                 .onChange(of: h) { _ in board = CGSize(width:w,height:h) }
+                 .onAppear { resizeBoard(CGSize(width:w,height:h)); if !restoredDraft && startsBlank { blankPrimary = true; paper = true; ink = .black; restoredDraft = true }; updateInk(); if resumeDraft && !restoredDraft { restoredDraft = true; loadDraft() } }
+                 .onChange(of: CGSize(width: w, height: h)) { _, size in resizeBoard(size) }
             }
             TextField("添加一段笔记", text: $note).textFieldStyle(.roundedBorder).padding(.horizontal)
             ScrollView(.horizontal,showsIndicators:false) {
@@ -126,7 +125,12 @@ struct JournalEditor: View {
                             let index = blankPrimary ? min(selectedPhoto, extras.count - 1) : selectedPhoto == 0 ? extras.count - 1 : selectedPhoto - 1
                             extras.remove(at: index)
                             if extraBytes.indices.contains(index) { extraBytes.remove(at: index) }
-                            transforms = blankPrimary ? [:] : transforms.filter { $0.key == 0 }
+                            let removed = index + (blankPrimary ? 0 : 1)
+                            var updated: [Int: JournalPhotoTransform] = [:]
+                            for (key, transform) in transforms where key != removed {
+                                updated[key > removed ? key - 1 : key] = transform
+                            }
+                            transforms = updated
                             selectedPhoto = 0
                         }
                     }
@@ -166,7 +170,7 @@ struct JournalEditor: View {
                 if !images.isEmpty {
                     if replaceExtras {
                         extras.removeAll(); extraBytes.removeAll()
-                        transforms = transforms.filter { $0.key == 0 }
+                        transforms = blankPrimary ? [:] : transforms.filter { $0.key == 0 }
                     }
                     extras.append(contentsOf: images.prefix(3 - extras.count))
                     selectedPhoto = 0
@@ -175,6 +179,15 @@ struct JournalEditor: View {
             }
          }
     }
+    private func resizeBoard(_ size: CGSize) {
+        guard size.width > 0, size.height > 0, size != board else { return }
+        if board.width > 0, board.height > 0, !canvas.drawing.strokes.isEmpty {
+            let change = CGAffineTransform(scaleX: size.width / board.width, y: size.height / board.height)
+            canvas.drawing = canvas.drawing.transformed(using: change)
+        }
+        board = size
+    }
+
     private func updateInk() { canvas.tool = PKInkingTool([PKInkingTool.InkType.pen,.pencil,.marker][pen], color: UIColor(ink), width: width) }
     private func cells(_ size: CGSize) -> [CGRect] {
         let count = extras.count + (blankPrimary ? 0 : 1)
@@ -182,6 +195,9 @@ struct JournalEditor: View {
         if count == 1 { return [CGRect(origin:.zero,size:size)] }
         return (0..<count).map { i in
             if layout == 0 { return CGRect(x:0,y:CGFloat(i)*size.height/CGFloat(count),width:size.width,height:size.height/CGFloat(count)) }
+            if count == 3 && i == 2 {
+                return CGRect(x: 0, y: size.height / 2, width: size.width, height: size.height / 2)
+            }
             let rows = CGFloat((count+1)/2)
             return CGRect(x:CGFloat(i%2)*size.width/2,y:CGFloat(i/2)*size.height/rows,width:size.width/2,height:size.height/rows)
         }
@@ -237,8 +253,8 @@ struct JournalEditor: View {
             extraBytes = Array((d["extras"] as? [Data] ?? []).prefix(3))
             extras = extraBytes.compactMap { UIImage(data: $0) }
             guard extras.count == extraBytes.count else { invalidDraft = true; status = "附图损坏，已保护原稿"; return }
-            transforms = (d["transforms"] as? Data).flatMap { try? JSONDecoder().decode([Int: JournalPhotoTransform].self, from: $0) } ?? [:]
-            transforms = transforms.filter { $0.key >= 0 && $0.key <= extras.count }.mapValues { $0.normalized }
+            transforms = try (d["transforms"] as? Data).map { try JSONDecoder().decode([Int: JournalPhotoTransform].self, from: $0) } ?? [:]
+            transforms = transforms.filter { $0.key >= 0 && $0.key < extras.count + (blankPrimary ? 0 : 1) }.mapValues { $0.normalized }
             let ratio = d["ratio"] as? Double ?? 0
             canvasRatio = ratio.isFinite && ratio >= 0.25 && ratio <= 4 ? CGFloat(ratio) : nil
             selectedPhoto = 0
@@ -623,7 +639,7 @@ struct FreeJournalBoard: View {
     @State private var pan = CGSize.zero
     @State private var zoom: CGFloat = 1
     @GestureState private var panDelta = CGSize.zero
-    @GestureState private var pinch: MagnifyGesture.Value?
+    @GestureState private var pinch: MagnifyGesture.Value? = nil
     @State private var undo: [FreeJournalSnapshot] = []
     @State private var redo: [FreeJournalSnapshot] = []
     @State private var appPicker = false
@@ -804,7 +820,7 @@ struct FreeJournalBoard: View {
                     }
             }.presentationDetents([.medium, .large])
         }
-        .sheet(isPresented: $history) { historySheet }
+        .sheet(isPresented: $history, onDismiss: { drafts = [] }) { historySheet }
         .alert("重命名手帐", isPresented: $renameBoard) {
             TextField("名称", text: $pendingName)
             Button("保存") {
@@ -879,7 +895,7 @@ struct FreeJournalBoard: View {
                 let directions: [CGPoint] = [.init(x:-1,y:-1),.init(x:0,y:-1),.init(x:1,y:-1),.init(x:-1,y:0),.init(x:1,y:0),.init(x:-1,y:1),.init(x:0,y:1),.init(x:1,y:1)]
                 let d = directions[index]
                 Circle().fill(.white).overlay { Circle().stroke(.blue, lineWidth: 2) }
-                    .frame(width: 10, height: 10).frame(width: 32, height: 32).contentShape(Rectangle())
+                    .frame(width: 10, height: 10).frame(width: 44, height: 44).contentShape(Rectangle())
                     .position(x: (d.x + 1) * item.width * scale / 2, y: (d.y + 1) * item.height * scale / 2)
                     .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
                         guard !item.locked, let i = items.firstIndex(where: { $0.id == item.id }) else { return }
@@ -897,9 +913,9 @@ struct FreeJournalBoard: View {
                     }.onEnded { _ in finishObjectGesture() })
             }
             Image(systemName: "rotate.right")
-                .font(.caption).foregroundStyle(.blue).frame(width: 36,height: 36)
+                .font(.caption).foregroundStyle(.blue).frame(width: 44,height: 44)
                 .background(.regularMaterial, in: Circle())
-                .position(x: item.width * scale / 2, y: -26)
+                .position(x: item.width * scale / 2, y: -44)
                 .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
                     guard !item.locked, let i = items.firstIndex(where: { $0.id == item.id }) else { return }
                     if dragStart == nil { dragStart = items }
