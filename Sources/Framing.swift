@@ -19,6 +19,6 @@ enum Framing {
                 : CGSize(width: 24 * unit, height: 65 * unit)
         }
         return CGRect(x: floor(extent.midX - size.width / 2), y: floor(extent.midY - size.height / 2),
-                      width: floor(size.width), height: floor(size.height))
+                      width: floor(size.width + 0.000001), height: floor(size.height + 0.000001))
     }
 }
