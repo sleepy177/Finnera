@@ -1,4 +1,5 @@
 import AVKit
+import PencilKit
 import SwiftUI
 import AVFoundation
 import Photos
@@ -1067,6 +1068,7 @@ final class CameraLevel: ObservableObject {
 }
 struct CameraScreen: View {
     @StateObject private var camera = Camera()
+    @State private var showJournal = false
     @StateObject private var dualCapture = DualCaptureBridge()
     @StateObject private var level = CameraLevel()
     @AppStorage("finnera.level.enabled") private var showLevel = false
@@ -1475,11 +1477,16 @@ struct CameraScreen: View {
                 HStack {
                     Button("删除", role: .destructive) { confirmDiscard = true }.disabled(camera.busy)
                     Spacer()
+                    Button("影像手账") { showJournal = true }.disabled(camera.photo == nil || camera.busy)
                     Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
                 }.padding()
             }.confirmationDialog("放弃这张照片？", isPresented: $confirmDiscard, titleVisibility: .visible) {
                 Button("删除照片", role: .destructive) { guard !camera.busy else { return }; camera.discard(); showPhoto = false }
                 Button("取消", role: .cancel) {}
+            }.sheet(isPresented: $showJournal) {
+                if let data = camera.photo, let image = UIImage(data: data) {
+                    JournalEditor(photo: image)
+                }
             }
         }.sheet(isPresented: $showBodies) {
             ScrollView {
@@ -1573,5 +1580,106 @@ struct AnyCameraStack<Content: View>: View {
     var body: some View {
         if vertical { VStack(spacing: 8) { content } }
         else { HStack(spacing: 8) { content } }
+    }
+}
+
+private struct JournalCanvas: UIViewRepresentable {
+    let canvas: PKCanvasView
+    func makeUIView(context: Context) -> PKCanvasView {
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
+        canvas.drawingPolicy = .anyInput
+        canvas.isScrollEnabled = false
+        return canvas
+    }
+    func updateUIView(_ uiView: PKCanvasView, context: Context) {}
+}
+
+private struct JournalEditor: View {
+    let photo: UIImage
+    @Environment(\.dismiss) private var dismiss
+    @State private var canvas = PKCanvasView()
+    @State private var note = ""
+    @State private var ink: Color = .white
+    @State private var paper = false
+    @State private var width: CGFloat = 4
+    @State private var board: CGSize = .zero
+    @State private var status = ""
+    @State private var saving = false
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Button("关闭") { dismiss() }
+                Spacer()
+                Text("影像手账").font(.headline)
+                Spacer()
+                Button("保存") { export() }.disabled(saving || board.width <= 0)
+            }.padding(.horizontal)
+            GeometryReader { proxy in
+                let ratio = photo.size.width / max(1,photo.size.height)
+                let w = min(proxy.size.width, proxy.size.height * ratio)
+                let h = w / ratio
+                ZStack {
+                    Image(uiImage: photo).resizable().scaledToFill().frame(width:w,height:h).clipped()
+                    JournalCanvas(canvas: canvas)
+                    if !note.isEmpty {
+                        VStack { Spacer(); Text(note).font(.system(size: 20, design: .rounded)).foregroundColor(paper ? .black : .white).padding(10).background(paper ? Color.white.opacity(0.88) : Color.black.opacity(0.35)).cornerRadius(12) }
+                            .padding(12).allowsHitTesting(false)
+                    }
+                }.frame(width:w,height:h).clipped()
+                 .frame(maxWidth:.infinity,maxHeight:.infinity)
+                 .onAppear { board = CGSize(width:w,height:h); updateInk() }
+                 .onChange(of: w) { _ in board = CGSize(width:w,height:h) }
+                 .onChange(of: h) { _ in board = CGSize(width:w,height:h) }
+            }
+            TextField("添加一段笔记", text: $note).textFieldStyle(.roundedBorder).padding(.horizontal)
+            HStack {
+                ColorPicker("画笔", selection: $ink, supportsOpacity: false).labelsHidden()
+                Slider(value: $width, in: 1...16).accessibilityLabel("笔宽")
+                Button { canvas.tool = PKEraserTool(.vector) } label: { Image(systemName:"eraser") }
+                Button { updateInk() } label: { Image(systemName:"pencil.tip") }
+                Button { canvas.undoManager?.undo() } label: { Image(systemName:"arrow.uturn.backward") }
+                Button { canvas.undoManager?.redo() } label: { Image(systemName:"arrow.uturn.forward") }
+                Button { paper.toggle() } label: { Image(systemName:"note.text") }
+            }.padding().modifier(PaletteSurface())
+            if !status.isEmpty { Text(status).font(.caption) }
+        }.padding(.vertical)
+         .onChange(of: ink) { _ in updateInk() }
+         .onChange(of: width) { _ in updateInk() }
+    }
+    private func updateInk() { canvas.tool = PKInkingTool(.pen, color: UIColor(ink), width: width) }
+    private func export() {
+        guard board.width > 0, board.height > 0, !saving else { return }
+        saving = true
+        let size = CGSize(width: photo.size.width * photo.scale, height: photo.size.height * photo.scale)
+        let scale = size.width / board.width
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let drawing = canvas.drawing.image(from: CGRect(origin:.zero,size:board),scale:scale)
+        let result = UIGraphicsImageRenderer(size:size,format:format).image { ctx in
+            photo.draw(in:CGRect(origin:.zero,size:size))
+            drawing.draw(in:CGRect(origin:.zero,size:size))
+            if !note.isEmpty {
+                let font = UIFont.systemFont(ofSize:20*scale)
+                let paragraph = NSMutableParagraphStyle(); paragraph.alignment = .center
+                let attributes: [NSAttributedString.Key:Any] = [.font:font,.foregroundColor:paper ? UIColor.black : UIColor.white,.paragraphStyle:paragraph]
+                let text = NSAttributedString(string:note,attributes:attributes)
+                let margin = 22*scale
+                let available = max(1,size.width-2*margin)
+                let measured = text.boundingRect(with:CGSize(width:available,height:size.height),options:[.usesLineFragmentOrigin,.usesFontLeading],context:nil)
+                let rect = CGRect(x:margin,y:max(margin,size.height-margin-measured.height),width:available,height:measured.height)
+                (paper ? UIColor.white.withAlphaComponent(0.88) : UIColor.black.withAlphaComponent(0.35)).setFill()
+                UIBezierPath(roundedRect:rect.insetBy(dx:-8*scale,dy:-8*scale),cornerRadius:12*scale).fill()
+                text.draw(with:rect,options:[.usesLineFragmentOrigin,.usesFontLeading],context:nil)
+            }
+        }
+        PHPhotoLibrary.requestAuthorization(for:.addOnly) { auth in
+            guard auth == .authorized || auth == .limited else {
+                DispatchQueue.main.async { saving = false; status = "未获得相册保存权限" }; return
+            }
+            PHPhotoLibrary.shared().performChanges({ PHAssetChangeRequest.creationRequestForAsset(from:result) }) { ok,error in
+                DispatchQueue.main.async { saving = false; status = ok ? "手账已保存，原照片保留" : (error?.localizedDescription ?? "保存失败") }
+            }
+        }
     }
 }
