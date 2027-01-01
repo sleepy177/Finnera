@@ -78,6 +78,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var previewLook: Look = .natural
     private var previewStrength = 1.0, previewTone = 0.0, previewChroma = 0.0
     private var lastPreviewTime = 0.0
+    private let previewDelivery = DispatchSemaphore(value: 1)
     @Published private(set) var filteredFrame: CGImage?
     func updateLiveLook(_ look: Look, strength: Double, tone: Double, chroma: Double) {
         previewQueue.async { self.previewLook = look; self.previewStrength = strength; self.previewTone = tone; self.previewChroma = chroma }
@@ -86,12 +87,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let now = CACurrentMediaTime()
         guard now - lastPreviewTime >= 1.0 / 24, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         lastPreviewTime = now
+        guard previewStrength > 0, previewLook != .natural || previewTone != 0 || previewChroma != 0 else { return }
+        guard previewDelivery.wait(timeout: .now()) == .success else { return }
         let raw = CIImage(cvPixelBuffer: buffer)
         let scale = min(1, 960 / max(raw.extent.width, raw.extent.height))
         let small = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let image = previewLook.process(small, strength: previewStrength, tone: previewTone, chroma: previewChroma, preview: true)
-        guard let frame = previewContext.createCGImage(image, from: image.extent) else { return }
-        DispatchQueue.main.async { self.filteredFrame = frame }
+        guard let frame = previewContext.createCGImage(image, from: image.extent) else { previewDelivery.signal(); return }
+        DispatchQueue.main.async { self.filteredFrame = frame; self.previewDelivery.signal() }
     }
     private func configurePreviewConnection() {
         guard let c = videoOutput.connection(with: .video) else { return }
@@ -176,6 +179,21 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             } catch { DispatchQueue.main.async { self.message = error.localizedDescription } }
         }
     }
+    @Published var whiteBalanceSupported = false
+    @Published var manualWhiteBalance = false
+    @Published var temperature: Float = 6500
+    @Published var tint: Float = 0
+    func applyWhiteBalance() {
+        let manual = manualWhiteBalance, t = temperature, tint = tint
+        adjustDevice { d in
+            if manual && d.isWhiteBalanceModeSupported(.locked) {
+                let raw = d.deviceWhiteBalanceGains(for: AVCaptureDevice.WhiteBalanceTemperatureAndTintValues(temperature: t, tint: tint))
+                let limit = d.maxWhiteBalanceGain
+                let gains = AVCaptureDevice.WhiteBalanceGains(redGain: min(limit, max(1, raw.redGain)), greenGain: min(limit, max(1, raw.greenGain)), blueGain: min(limit, max(1, raw.blueGain)))
+                d.setWhiteBalanceModeLocked(with: gains, completionHandler: nil)
+            } else if d.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) { d.whiteBalanceMode = .continuousAutoWhiteBalance }
+        }
+    }
     @Published var exposureBias: Float = 0
     @Published var minBias: Float = 0
     @Published var maxBias: Float = 0
@@ -199,6 +217,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             self.shutter = CMTimeGetSeconds(d.exposureDuration)
             self.manualSupported = d.isExposureModeSupported(.custom)
             self.focusSupported = d.isLockingFocusWithCustomLensPositionSupported
+            self.whiteBalanceSupported = d.isWhiteBalanceModeSupported(.locked)
+            self.manualWhiteBalance = false
+            self.exposureBias = d.exposureTargetBias
+            self.focus = d.lensPosition
         }
     }
     func adjustDevice(_ change: @escaping (AVCaptureDevice) -> Void) {
@@ -524,6 +546,28 @@ struct CameraScreen: View {
     @State private var dual = false
     @State private var dualChanging = false
     @State private var showPhoto = false
+    @State private var timerSeconds = 0
+    @State private var countdown = 0
+    @State private var countdownTask: Task<Void, Never>?
+    private func cancelCountdown() { countdownTask?.cancel(); countdownTask = nil; countdown = 0 }
+    private func triggerShutter() {
+        guard camera.ready, !camera.busy, !camera.unsaved, !dual, !dualChanging else {
+            if camera.unsaved { camera.message = "请先保存或放弃上一张照片" }; return
+        }
+        if countdown > 0 { cancelCountdown(); return }
+        if timerSeconds == 0 { takePhoto(); return }
+        countdown = timerSeconds
+        countdownTask = Task { @MainActor in
+            while countdown > 0 {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard !Task.isCancelled else { return }
+                countdown -= 1
+            }
+            countdownTask = nil
+            if !dual && !dualChanging && scenePhase == .active { takePhoto() }
+        }
+    }
+    private func takePhoto() { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: bodyStyle == .modern ? nil : bodyStyle.ratio) }
     @State private var confirmDiscard = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -567,7 +611,7 @@ struct CameraScreen: View {
                         Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
                     } else { Color.clear.frame(width: 44, height: 44) }
                     Spacer(minLength: 8)
-                    Button { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: bodyStyle == .modern ? nil : bodyStyle.ratio) } label: {
+                    Button { triggerShutter() } label: {
                         Circle().fill(bodyStyle.accent).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
                     }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy || dual || dualChanging).accessibilityLabel("拍照")
                     Spacer(minLength: 8)
@@ -607,6 +651,7 @@ struct CameraScreen: View {
                     }.foregroundColor(bodyStyle.accent)
                 }.allowsHitTesting(false).transition(.opacity)
             }
+            if countdown > 0 { Text("\(countdown)").font(.system(size: 84, weight: .semibold, design: .rounded)).foregroundColor(.white).shadow(radius: 8).allowsHitTesting(false) }
             if grid {
                 GeometryReader { geo in
                     Path { p in
@@ -627,6 +672,7 @@ struct CameraScreen: View {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
                     Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘").disabled(dual || dualChanging)
+                    Button { timerSeconds = timerSeconds == 0 ? 3 : timerSeconds == 3 ? 10 : 0 } label: { Label(timerSeconds == 0 ? "关闭" : "\(timerSeconds)s", systemImage: "timer") }.modifier(CameraButton()).accessibilityLabel("定时拍摄").disabled(dual || dualChanging || countdown > 0)
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
                     }
@@ -704,6 +750,17 @@ struct CameraScreen: View {
                                 if camera.maxShutter > camera.minShutter && camera.minShutter > 0 {
                                     Slider(value: Binding(get: { log(max(camera.shutter, camera.minShutter)) }, set: { camera.shutter = exp($0); camera.applyExposure() }), in: log(camera.minShutter)...log(camera.maxShutter))
                                 }
+                            }
+                        }
+                    }
+                    if camera.whiteBalanceSupported {
+                        Section(header: Text("白平衡")) {
+                            Toggle("手动白平衡", isOn: $camera.manualWhiteBalance).onChange(of: camera.manualWhiteBalance) { _ in camera.applyWhiteBalance() }
+                            if camera.manualWhiteBalance {
+                                Text("色温 \(Int(camera.temperature)) K")
+                                Slider(value: $camera.temperature, in: 2500...10000).onChange(of: camera.temperature) { _ in camera.applyWhiteBalance() }
+                                Text("色调 \(Int(camera.tint))")
+                                Slider(value: $camera.tint, in: -100...100).onChange(of: camera.tint) { _ in camera.applyWhiteBalance() }
                             }
                         }
                     }
@@ -820,8 +877,8 @@ struct CameraScreen: View {
                     else { withAnimation(motion) { tutorialPage += 1 } }
                 }.modifier(CameraButton())
             }.padding(24).preferredColorScheme(.dark)
-        }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { camera.stop() }.onChange(of: scenePhase) { phase in
-            if phase == .background { camera.stop(); dual = false; dualChanging = false }
+        }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
+            if phase == .background { cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
             else if phase == .active && tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() }
         }
     }
