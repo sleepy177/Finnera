@@ -1550,10 +1550,10 @@ struct CameraScreen: View {
             .fullScreenCover(isPresented: $showTutorial, onDismiss: tutorialDismissed) { tutorialContent }
     }
     private var tutorialContent: some View {
-        FinneraTutorial(page: $tutorialPage, camera: camera, selectedLook: look, selectedStrength: strength, selectedTone: tone, selectedChroma: chroma) {
+        FinneraTutorial(page: $tutorialPage, camera: camera, finish: {
             tutorialDone = true
             showTutorial = false
-        }
+        }, selectedLook: look, selectedStrength: strength, selectedTone: tone, selectedChroma: chroma)
     }
     private func tutorialDismissed() {
         tutorialDone = true
