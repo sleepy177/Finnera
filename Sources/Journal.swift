@@ -785,15 +785,14 @@ struct FreeJournalBoard: View {
     }
     private func object(_ item: FreeJournalItem) -> some View {
         ZStack {
-            if let data = item.photo, let image = UIImage(data: data) {
-                Image(uiImage: image).resizable().scaledToFit().scaleEffect(1 / max(0.5, item.crop ?? 1))
+            if let data = item.photo {
+                FreeJournalPreview(id: item.id, data: data).scaleEffect(1 / max(0.5, item.crop ?? 1))
             } else {
                 Text(item.text).font(.system(size: 22 * scale)).multilineTextAlignment(.center)
             }
         }.frame(width: item.width * scale, height: item.height * scale).clipped().opacity(item.opacity ?? 1)
             .contentShape(Rectangle())
-            .overlay { if selected == item.id { Rectangle().stroke(Color.blue, lineWidth: 2) } }
-            .rotationEffect(.degrees(item.angle))
+            .overlay { if selected == item.id { Rectangle().stroke(Color.blue, lineWidth: 2).allowsHitTesting(false) } }
             .onTapGesture { selected = item.id }
             .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
                 guard !item.locked, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
@@ -805,8 +804,48 @@ struct FreeJournalBoard: View {
                 items[index].x = abs(x - gx) * scale < 6 ? gx : x
                 items[index].y = abs(y - gy) * scale < 6 ? gy : y
             }.onEnded { _ in
-                if let before = dragStart { undo.append(before); redo.removeAll(); dragStart = nil; save() }
+                finishObjectGesture()
             })
+            .overlay { if selected == item.id && !item.locked && !drawingMode { resizeHandles(item) } }
+            .rotationEffect(.degrees(item.angle))
+    }
+    private func resizeHandles(_ item: FreeJournalItem) -> some View {
+        ZStack {
+            ForEach(0..<8) { index in
+                let directions: [CGPoint] = [.init(x:-1,y:-1),.init(x:0,y:-1),.init(x:1,y:-1),.init(x:-1,y:0),.init(x:1,y:0),.init(x:-1,y:1),.init(x:0,y:1),.init(x:1,y:1)]
+                let d = directions[index]
+                Circle().fill(.white).overlay { Circle().stroke(.blue, lineWidth: 2) }
+                    .frame(width: 10, height: 10).frame(width: 32, height: 32).contentShape(Rectangle())
+                    .position(x: (d.x + 1) * item.width * scale / 2, y: (d.y + 1) * item.height * scale / 2)
+                    .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
+                        guard !item.locked, let i = items.firstIndex(where: { $0.id == item.id }) else { return }
+                        if dragStart == nil { dragStart = items }
+                        guard let initial = dragStart?.first(where: { $0.id == item.id }) else { return }
+                        let a = initial.angle * .pi / 180
+                        let dx = (value.translation.width * cos(a) + value.translation.height * sin(a)) / scale
+                        let dy = (-value.translation.width * sin(a) + value.translation.height * cos(a)) / scale
+                        let w = min(8000, max(24, initial.width + dx * d.x))
+                        let h = min(8000, max(24, initial.height + dy * d.y))
+                        let cx = (w - initial.width) * d.x / 2, cy = (h - initial.height) * d.y / 2
+                        items[i].width = w; items[i].height = h
+                        items[i].x = initial.x + cx * cos(a) - cy * sin(a)
+                        items[i].y = initial.y + cx * sin(a) + cy * cos(a)
+                    }.onEnded { _ in finishObjectGesture() })
+            }
+            Image(systemName: "arrow.trianglehead.clockwise.rotate.90")
+                .font(.caption).foregroundStyle(.blue).frame(width: 36,height: 36)
+                .background(.regularMaterial, in: Circle())
+                .position(x: item.width * scale / 2, y: -26)
+                .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
+                    guard !item.locked, let i = items.firstIndex(where: { $0.id == item.id }) else { return }
+                    if dragStart == nil { dragStart = items }
+                    guard let initial = dragStart?.first(where: { $0.id == item.id }) else { return }
+                    items[i].angle = initial.angle + Double(value.translation.width) * 0.8
+                }.onEnded { _ in finishObjectGesture() })
+        }.frame(width: item.width * scale, height: item.height * scale)
+    }
+    private func finishObjectGesture() {
+        if let before = dragStart { undo.append(before); if undo.count > 30 { undo.removeFirst() }; redo.removeAll(); dragStart = nil; save() }
     }
     private func checkpoint() { undo.append(items); if undo.count > 30 { undo.removeFirst() }; redo.removeAll() }
     private func mutate(_ id: UUID, _ change: (inout FreeJournalItem) -> Void) {
@@ -912,6 +951,31 @@ private struct FreeJournalInk: UIViewRepresentable {
             let bytes = canvasView.drawing.transformed(using: transform.inverted()).dataRepresentation()
             world = bytes
             parent.data = bytes
+        }
+    }
+}
+
+private struct FreeJournalPreview: View {
+    let id: UUID
+    let data: Data
+    @State private var preview: UIImage?
+    private static let cache: NSCache<NSUUID, UIImage> = {
+        let cache = NSCache<NSUUID, UIImage>()
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+    var body: some View {
+        Group {
+            if let preview { Image(uiImage: preview).resizable().scaledToFit() }
+            else { Color.secondary.opacity(0.12) }
+        }.task(id: id) {
+            if let cached = Self.cache.object(forKey: id as NSUUID) { preview = cached; return }
+            let bytes = data
+            let result = await Task.detached(priority: .utility) { PrintFrame.thumbnail(bytes, limit: 1600) }.value
+            guard !Task.isCancelled, let result else { return }
+            let image = UIImage(cgImage: result)
+            Self.cache.setObject(image, forKey: id as NSUUID, cost: result.bytesPerRow * result.height)
+            preview = image
         }
     }
 }
