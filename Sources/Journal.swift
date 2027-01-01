@@ -628,6 +628,8 @@ private struct FreeJournalItem: Codable, Identifiable, Equatable {
     var opacity: Double? = nil
     var group: UUID? = nil
     var crop: CGFloat? = nil
+    var cropX: CGFloat? = nil
+    var cropY: CGFloat? = nil
 }
 struct FreeJournalBoard: View {
     var recent: UIImage?
@@ -670,6 +672,9 @@ struct FreeJournalBoard: View {
     @State private var saveTask: Task<Void, Never>?
     @State private var cropEditor = false
     @State private var cropValue: CGFloat = 1
+    @State private var cropX: CGFloat = 0
+    @State private var cropY: CGFloat = 0
+    @State private var importing = false
     @State private var opacityEditor = false
     @State private var opacityValue = 1.0
     @State private var guideX: CGFloat?
@@ -696,7 +701,12 @@ struct FreeJournalBoard: View {
                     .gesture(DragGesture().updating($panDelta) { value, state, _ in state = value.translation }.onEnded { value in
                         pan.width += value.translation.width; pan.height += value.translation.height
                     })
-                ForEach(items) { item in
+                ForEach(items.filter { item in
+                    let x = geo.size.width / 2 + pan.width + panDelta.width + item.x * scale
+                    let y = geo.size.height / 2 + pan.height + panDelta.height + item.y * scale
+                    let radius = hypot(item.width, item.height) * scale / 2 + 100
+                    return selected == item.id || (x + radius >= 0 && x - radius <= geo.size.width && y + radius >= 0 && y - radius <= geo.size.height)
+                }) { item in
                     object(item)
                         .position(x: geo.size.width / 2 + pan.width + panDelta.width + item.x * scale,
                                   y: geo.size.height / 2 + pan.height + panDelta.height + item.y * scale)
@@ -715,9 +725,9 @@ struct FreeJournalBoard: View {
                     .allowsHitTesting(drawingMode)
                 VStack {
                     HStack {
-                        Button { save(); dismiss() } label: { Image(systemName: "chevron.left") }.accessibilityLabel("返回")
+                        Button { save(); dismiss() } label: { Image(systemName: "chevron.left") }.accessibilityLabel("返回").disabled(importing)
                         Spacer()
-                        Button(boardName) { refreshDrafts(); history = true }.font(.headline)
+                        Button(boardName) { refreshDrafts(); history = true }.font(.headline).disabled(importing)
                         Spacer()
                         Button { save() } label: { Image(systemName: "checkmark") }.accessibilityLabel("保存")
                     }.padding().modifier(PaletteSurface())
@@ -730,7 +740,7 @@ struct FreeJournalBoard: View {
                                 Button("旋转") { transformGroup(id, factor: 1, degrees: 15) }.disabled(item.locked)
                                 Button("透明度") { opacityValue = item.opacity ?? 1; opacityEditor = true }.disabled(item.locked)
                                 if item.photo != nil {
-                                    Button("裁剪") { cropValue = item.crop ?? 1; cropEditor = true }.disabled(item.locked)
+                                    Button("裁剪") { cropValue = item.crop ?? 1; cropX = item.cropX ?? 0; cropY = item.cropY ?? 0; cropEditor = true }.disabled(item.locked)
                                 }
                                 Button(item.locked ? "解锁" : "锁定") { mutate(id) { $0.locked.toggle() } }
                                 Button("置顶") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { let value = items.remove(at: i); items.append(value) } }
@@ -762,6 +772,7 @@ struct FreeJournalBoard: View {
                         Spacer()
                         Button { zoom = 1; pan = .zero } label: { Text("\(Int(scale * 100))%").monospacedDigit() }
                     }.padding().modifier(PaletteSurface())
+                    if importing { ProgressView("正在导入照片").font(.caption) }
                     if !status.isEmpty { Text(status).font(.caption) }
                 }.padding(12)
             }
@@ -772,10 +783,12 @@ struct FreeJournalBoard: View {
             VStack(spacing: 16) {
                 Text("裁剪").font(.headline)
                 if let item = items.first(where: { $0.id == selected }), let data = item.photo {
-                    FreeJournalPreview(id: item.id, data: data).scaleEffect(1 / cropValue).frame(width: 260, height: 260).clipped()
+                    FreeJournalPreview(id: item.id, data: data).scaleEffect(1 / cropValue).offset(x: cropX * 130 * (1 / cropValue - 1), y: cropY * 130 * (1 / cropValue - 1)).frame(width: 260, height: 260).clipped()
                 }
                 Slider(value: $cropValue, in: 0.5...1)
-                Button("应用") { if let id = selected { mutate(id) { $0.crop = cropValue } }; cropEditor = false }
+                Slider(value: $cropX, in: -1...1) { Text("水平位置") }
+                Slider(value: $cropY, in: -1...1) { Text("垂直位置") }
+                Button("应用") { if let id = selected { mutate(id) { $0.crop = cropValue; $0.cropX = cropX; $0.cropY = cropY } }; cropEditor = false }
             }.padding(24).presentationDetents([.medium])
         }
         .sheet(isPresented: $opacityEditor) {
@@ -828,7 +841,7 @@ struct FreeJournalBoard: View {
     private func object(_ item: FreeJournalItem) -> some View {
         ZStack {
             if let data = item.photo {
-                FreeJournalPreview(id: item.id, data: data, resolution: scale > 2 ? 3200 : scale < 0.6 ? 800 : 1600).scaleEffect(1 / max(0.5, item.crop ?? 1))
+                FreeJournalPreview(id: item.id, data: data, resolution: scale > 2 ? 3200 : scale < 0.6 ? 800 : 1600).scaleEffect(1 / max(0.5, item.crop ?? 1)).offset(x: (item.cropX ?? 0) * item.width * scale / 2 * (1 / max(0.5, item.crop ?? 1) - 1), y: (item.cropY ?? 0) * item.height * scale / 2 * (1 / max(0.5, item.crop ?? 1) - 1))
             } else {
                 Text(item.text).font(.system(size: 22 * scale)).multilineTextAlignment(.center)
             }
@@ -843,7 +856,7 @@ struct FreeJournalBoard: View {
                 let x = initial.x + value.translation.width / scale
                 let y = initial.y + value.translation.height / scale
                 let gx = (x / 24).rounded() * 24, gy = (y / 24).rounded() * 24
-                let others = items.filter { $0.id != item.id }
+                let others = items.filter { $0.id != item.id && (initial.group == nil || $0.group != initial.group) }
                 let xs = others.flatMap { other in [other.x, other.x - other.width / 2 + initial.width / 2, other.x + other.width / 2 - initial.width / 2] }
                 let ys = others.flatMap { other in [other.y, other.y - other.height / 2 + initial.height / 2, other.y + other.height / 2 - initial.height / 2] }
                 let sx = xs.min(by: { abs($0 - x) < abs($1 - x) })
@@ -876,7 +889,7 @@ struct FreeJournalBoard: View {
                         guard !item.locked, let i = items.firstIndex(where: { $0.id == item.id }) else { return }
                         if dragStart == nil { dragStart = items }
                         guard let initial = dragStart?.first(where: { $0.id == item.id }) else { return }
-                        let a = initial.angle * .pi / 180
+                        let a = CGFloat(initial.angle * .pi / 180)
                         let dx = (value.translation.width * cos(a) + value.translation.height * sin(a)) / scale
                         let dy = (-value.translation.width * sin(a) + value.translation.height * cos(a)) / scale
                         let w = min(8000, max(24, initial.width + dx * d.x))
@@ -901,7 +914,8 @@ struct FreeJournalBoard: View {
     }
     private func finishObjectGesture() {
         guideX = nil; guideY = nil
-        if let before = dragStart { undo.append(FreeJournalSnapshot(items: before, ink: inkData)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll(); dragStart = nil; save() }
+        if let before = dragStart, before != items { undo.append(FreeJournalSnapshot(items: before, ink: inkData)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll(); dragStart = nil; save() }
+        dragStart = nil
     }
     private func checkpoint() { undo.append(FreeJournalSnapshot(items: items, ink: inkData)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll() }
     private func stepHistory(back: Bool) {
@@ -945,12 +959,22 @@ struct FreeJournalBoard: View {
         checkpoint(); change(&items[i])
     }
     private func add(_ images: [UIImage]) {
-        guard !images.isEmpty else { return }
-        checkpoint()
-        for (index, image) in images.enumerated() {
-            guard let data = image.jpegData(compressionQuality: 0.95), image.size.width > 0, image.size.height > 0 else { continue }
-            let item = FreeJournalItem(photo: data, x: -pan.width / zoom + CGFloat(index * 24), y: -pan.height / zoom + CGFloat(index * 24), width: 240, height: 240 * image.size.height / image.size.width)
-            items.append(item); selected = item.id
+        guard !images.isEmpty, !importing else { return }
+        importing = true
+        let target = boardID
+        let origin = CGPoint(x: -pan.width / zoom, y: -pan.height / zoom)
+        Task { @MainActor in
+            let prepared = await Task.detached(priority: .userInitiated) {
+                images.enumerated().compactMap { index, image -> FreeJournalItem? in
+                    autoreleasepool {
+                        guard image.size.width > 0, image.size.height > 0, let data = image.jpegData(compressionQuality: 0.95) else { return nil }
+                        return FreeJournalItem(photo: data, x: origin.x + CGFloat(index * 24), y: origin.y + CGFloat(index * 24), width: 240, height: 240 * image.size.height / image.size.width)
+                    }
+                }
+            }.value
+            importing = false
+            guard boardID == target, !prepared.isEmpty else { return }
+            checkpoint(); items.append(contentsOf: prepared); selected = prepared.last?.id; save()
         }
     }
     private func deleteDraft(_ url: URL) {
