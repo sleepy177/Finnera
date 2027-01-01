@@ -8,15 +8,21 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - name: Require Duo-capable SDK
+      - name: Detect SDK capabilities
         run: |
           xcodebuild -version
           SDK=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "iPhoneOS SDK: $SDK"
-          python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split("."))) >= (27,1), "iOS 27.1 SDK or newer required"' "$SDK"
+          python3 -c 'import sys; assert tuple(map(int,sys.argv[1].split("."))) >= (26,0), "iOS 26 SDK or newer required"' "$SDK"
+          if python3 -c 'import sys; sys.exit(0 if tuple(map(int,sys.argv[1].split("."))) >= (27,1) else 1)' "$SDK"; then
+            echo "FINNERA_FLAGS=FINNERA_DUO_SDK" >> "$GITHUB_ENV"
+          else
+            echo "FINNERA_FLAGS=" >> "$GITHUB_ENV"
+            echo "::notice::Building standard iPhone compatibility IPA without Duo-specific SDK symbols"
+          fi
       - run: brew install xcodegen
       - run: xcodegen generate
-      - run: xcodebuild -project Finnera.xcodeproj -scheme Finnera -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedData build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+      - run: xcodebuild -project Finnera.xcodeproj -scheme Finnera -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedData build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$FINNERA_FLAGS" build
       - run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/Finnera.app Payload/
