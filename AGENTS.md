@@ -14,3 +14,5 @@ Support iPhone Duo inner/outer displays and resizing, side controls for compact 
 - Commit e147261be93fb7d8e393bf883988a6f3fb036b6a: prevent duplicate photo saves, disable discard during save, snapshot manual exposure state before device queue dispatch. Source review only; device build and runtime verification pending.
 - Run 20 failed before compilation: hosted Xcode 26.6, iPhoneOS SDK 26.5; Duo gate requires 27.1. Do not claim Duo API verification or IPA delivery.
 - Remaining: actual SDK signature audit, lifecycle and session handoff, preview/capture framing, durable unsaved photo recovery, live filtering, MultiCam still/video outputs and physical-device tests. Current MultiCam is preview only.
+
+- Commit 5d41f019ad329d4523472c26e0c41505dd49a9b7: atomic local draft persistence and launch recovery, draft cleanup, scene-phase stop/restart, dual-preview pinch sizing. Source changes only; compile and device tests pending. Draft disk I/O currently on main queue; background dual handoff and cleanup failure recovery need further hardening. MultiCam still/video remains unimplemented.
