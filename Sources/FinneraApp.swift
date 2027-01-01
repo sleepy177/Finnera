@@ -1504,7 +1504,7 @@ struct CameraScreen: View {
                  .position(x: region.midX, y: region.midY)
             }
     }
-    var body: some View {
+    private var cameraLayers: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             CameraPreview(session: camera.session, onFocus: camera.focusAt, device: camera.activeDevice, onRotation: camera.updateCaptureAngle, onPreviewRotation: camera.updatePreviewAngle).ignoresSafeArea()
@@ -1519,12 +1519,7 @@ struct CameraScreen: View {
             }
             if dual { DualPreview(bridge: dualCapture, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
             if let framingRatio = effectiveRatio, !dual { FinneraFramingOverlay(ratio: framingRatio, style: bodyStyle) }
-            if let start = recordingStarted, camera.recording || dualCapture.recording {
-                VStack { TimelineView(.periodic(from: start, by: 1)) { context in
-                    let seconds = max(0, Int(context.date.timeIntervalSince(start)))
-                    Text(String(format: "%02d:%02d", seconds / 60, seconds % 60)).font(.system(.body, design: .monospaced).weight(.semibold)).padding(8).background(Color.red, in: Capsule())
-                }; Spacer() }.padding(.top, 64).allowsHitTesting(false)
-            }
+            if let start = recordingStarted, camera.recording || dualCapture.recording { FinneraRecordingBadge(start: start) }
             if countdown > 0 { Text("\(countdown)").font(.system(size: 84, weight: .semibold, design: .rounded)).foregroundColor(.white).shadow(radius: 8).allowsHitTesting(false) }
             if showLevel && level.available && !dual {
                 ZStack {
@@ -1545,7 +1540,10 @@ struct CameraScreen: View {
                 }.allowsHitTesting(false).transition(.opacity)
             }
             controlOverlay
-        }.sheet(isPresented: $showJournalLibrary) { JournalLibrary() }.sheet(isPresented: $showPhoto) {
+        }
+    }
+    var body: some View {
+        cameraLayers.sheet(isPresented: $showJournalLibrary) { JournalLibrary() }.sheet(isPresented: $showPhoto) {
                 photoSheet
         }.sheet(isPresented: $showBodies) {
                 bodyPicker
@@ -1867,5 +1865,20 @@ private struct FinneraFramingOverlay: View {
                 }.padding(12).frame(width: width, height: height)
             }.foregroundColor(style.accent)
         }.allowsHitTesting(false).transition(.opacity)
+    }
+}
+
+private struct FinneraRecordingBadge: View {
+    let start: Date
+    var body: some View {
+        VStack {
+            TimelineView(.periodic(from: start, by: 1)) { context in
+                let seconds = max(0, Int(context.date.timeIntervalSince(start)))
+                let label = String(format: "%02d:%02d", seconds / 60, seconds % 60)
+                Text(label).font(Font.body.monospaced().weight(.semibold))
+                    .padding(8).background(Color.red, in: Capsule())
+            }
+            Spacer()
+        }.padding(.top, 64).allowsHitTesting(false)
     }
 }
