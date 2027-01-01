@@ -1400,50 +1400,8 @@ struct CameraScreen: View {
                     }.buttonStyle(.plain).accessibilityLabel("变焦刻度盘")
                 }.padding(4).modifier(FloatingSurface())
                 if showPro {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack { Text("专业参数").font(.headline); Spacer(); Button { withAnimation(motion) { showPro = false } } label: { Image(systemName: "xmark").frame(width: 44, height: 44) } }
-                            
-                    Section(header: Text("曝光")) {
-                        if camera.maxBias > camera.minBias && !camera.manualExposure {
-                            Text(String(format: "EV %+.1f", camera.exposureBias))
-                            Slider(value: Binding(get: { camera.exposureBias }, set: { camera.applyBias($0) }), in: camera.minBias...camera.maxBias)
-                        }
-                        if camera.manualSupported {
-                            Toggle("手动曝光", isOn: $camera.manualExposure).onChange(of: camera.manualExposure) { _ in camera.applyExposure() }
-                            if camera.manualExposure {
-                                Text("ISO \(Int(camera.iso))")
-                                if camera.maxISO > camera.minISO {
-                                    Slider(value: $camera.iso, in: camera.minISO...camera.maxISO).onChange(of: camera.iso) { _ in camera.applyExposure() }
-                                }
-                                Text(String(format: "快门 %.4f 秒", camera.shutter))
-                                if camera.maxShutter > camera.minShutter && camera.minShutter > 0 {
-                                    Slider(value: Binding(get: { log(max(camera.shutter, camera.minShutter)) }, set: { camera.shutter = exp($0); camera.applyExposure() }), in: log(camera.minShutter)...log(camera.maxShutter))
-                                }
-                            }
-                        }
-                    }
-                    if camera.whiteBalanceSupported {
-                        Section(header: Text("白平衡")) {
-                            Toggle("手动白平衡", isOn: $camera.manualWhiteBalance).onChange(of: camera.manualWhiteBalance) { _ in camera.applyWhiteBalance() }
-                            if camera.manualWhiteBalance {
-                                Text("色温 \(Int(camera.temperature)) K")
-                                Slider(value: $camera.temperature, in: 2500...10000).onChange(of: camera.temperature) { _ in camera.applyWhiteBalance() }
-                                Text("色调 \(Int(camera.tint))")
-                                Slider(value: $camera.tint, in: -100...100).onChange(of: camera.tint) { _ in camera.applyWhiteBalance() }
-                            }
-                        }
-                    }
-                    if camera.focusSupported {
-                        Section(header: Text("对焦")) {
-                            Slider(value: Binding(get: { camera.focus }, set: { camera.applyFocus($0) }), in: 0...1)
-                            Button("恢复自动对焦") { camera.autoFocus() }
-                        }
-                    }
-                
-                        }.padding(12)
-                    }.frame(maxWidth: 320, maxHeight: sideControls ? 120 : 220).modifier(SoftCameraEdges()).modifier(PaletteSurface())
-                    .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
+                    FinneraProPanel(camera: camera, compact: sideControls, close: { withAnimation(motion) { showPro = false } })
+                        .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 if showPalette && showColorFineTune {
                     FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: sideControls)
@@ -2034,6 +1992,58 @@ private struct FinneraColorFineTune: View {
                         }.frame(height: compact ? 76 : 110)
                         Slider(value: $strength, in: 0...1).accessibilityLabel("风格强度")
                     }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
+                    
+    }
+}
+
+private struct FinneraProPanel: View {
+    @ObservedObject var camera: Camera
+    let compact: Bool
+    let close: () -> Void
+    var body: some View {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack { Text("专业参数").font(.headline); Spacer(); Button { close() } label: { Image(systemName: "xmark").frame(width: 44, height: 44) } }
+                            
+                    Section(header: Text("曝光")) {
+                        if camera.maxBias > camera.minBias && !camera.manualExposure {
+                            Text(String(format: "EV %+.1f", camera.exposureBias))
+                            Slider(value: Binding(get: { camera.exposureBias }, set: { camera.applyBias($0) }), in: camera.minBias...camera.maxBias)
+                        }
+                        if camera.manualSupported {
+                            Toggle("手动曝光", isOn: $camera.manualExposure).onChange(of: camera.manualExposure) { _ in camera.applyExposure() }
+                            if camera.manualExposure {
+                                Text("ISO \(Int(camera.iso))")
+                                if camera.maxISO > camera.minISO {
+                                    Slider(value: $camera.iso, in: camera.minISO...camera.maxISO).onChange(of: camera.iso) { _ in camera.applyExposure() }
+                                }
+                                Text(String(format: "快门 %.4f 秒", camera.shutter))
+                                if camera.maxShutter > camera.minShutter && camera.minShutter > 0 {
+                                    Slider(value: Binding(get: { log(max(camera.shutter, camera.minShutter)) }, set: { camera.shutter = exp($0); camera.applyExposure() }), in: log(camera.minShutter)...log(camera.maxShutter))
+                                }
+                            }
+                        }
+                    }
+                    if camera.whiteBalanceSupported {
+                        Section(header: Text("白平衡")) {
+                            Toggle("手动白平衡", isOn: $camera.manualWhiteBalance).onChange(of: camera.manualWhiteBalance) { _ in camera.applyWhiteBalance() }
+                            if camera.manualWhiteBalance {
+                                Text("色温 \(Int(camera.temperature)) K")
+                                Slider(value: $camera.temperature, in: 2500...10000).onChange(of: camera.temperature) { _ in camera.applyWhiteBalance() }
+                                Text("色调 \(Int(camera.tint))")
+                                Slider(value: $camera.tint, in: -100...100).onChange(of: camera.tint) { _ in camera.applyWhiteBalance() }
+                            }
+                        }
+                    }
+                    if camera.focusSupported {
+                        Section(header: Text("对焦")) {
+                            Slider(value: Binding(get: { camera.focus }, set: { camera.applyFocus($0) }), in: 0...1)
+                            Button("恢复自动对焦") { camera.autoFocus() }
+                        }
+                    }
+                
+                        }.padding(12)
+                    }.frame(maxWidth: 320, maxHeight: compact ? 120 : 220).modifier(SoftCameraEdges()).modifier(PaletteSurface())
                     
     }
 }
