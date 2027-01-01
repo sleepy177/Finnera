@@ -22,6 +22,13 @@ struct JournalEditor: View {
     let captureDate: Date
     let captureLocation: CLLocation?
     var resumeDraft = false
+    var existingURL: URL? = nil
+    @State private var newID = UUID()
+    @State private var originalBytes: Data?
+    @State private var extraBytes: [Data] = []
+    @State private var replaceExtras = false
+    @State private var invalidDraft = false
+    @Environment(\.scenePhase) private var phase
     @State private var restoredDraft = false
     @Environment(\.dismiss) private var dismiss
     @State private var canvas = PKCanvasView()
@@ -46,7 +53,9 @@ struct JournalEditor: View {
         Binding(get: { transforms[selectedPhoto] ?? .init() }, set: { transforms[selectedPhoto] = $0 })
     }
     private var fontName: String { ["HelveticaNeue", "Noteworthy-Bold", "ChalkboardSE-Regular", "BradleyHandITCTT-Bold"][fontIndex] }
-    private var draftURL: URL { FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0].appendingPathComponent("JournalDraft.plist") }
+    private var draftURL: URL {
+        existingURL ?? JournalRecord.folder.appendingPathComponent(newID.uuidString).appendingPathExtension("plist")
+    }
     @State private var ink: Color = .white
     @State private var paper = false
     @State private var width: CGFloat = 4
@@ -56,7 +65,7 @@ struct JournalEditor: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Button("关闭") { dismiss() }
+                Button("关闭") { if invalidDraft || saveDraft() { dismiss() } }
                 Spacer()
                 Text("影像手账").font(.headline)
                 Spacer()
@@ -103,10 +112,20 @@ struct JournalEditor: View {
                     }
                     Menu("装饰") { ForEach(["","♡","✦","✿","— 记忆 —",DateFormatter.localizedString(from:Date(),dateStyle:.medium,timeStyle:.none)],id:\.self) { item in Button(item.isEmpty ? "无" : item) { sticker = item } } }
                     Menu("相纸") { ForEach(0..<3) { i in Button(["无","白边","黑边"][i]) { frameStyle = i } } }
-                    Button("加照片") { picking = true }
+                    Button("加照片") { replaceExtras = false; picking = true }.disabled(extras.count >= 3)
+                    if !extras.isEmpty {
+                        Button("替换附图") { replaceExtras = true; picking = true }
+                        Button("移除附图", role: .destructive) {
+                            let index = selectedPhoto == 0 ? extras.count - 1 : selectedPhoto - 1
+                            extras.remove(at: index)
+                            if extraBytes.indices.contains(index) { extraBytes.remove(at: index) }
+                            transforms = transforms.filter { $0.key == 0 }
+                            selectedPhoto = 0
+                        }
+                    }
                     Button("布局") { layout = (layout+1)%2 }
                     Button("存草稿") { saveDraft() }
-                    Button("读草稿") { loadDraft() }
+                    Button("读草稿") { loadDraft() }.disabled(!FileManager.default.fileExists(atPath: draftURL.path))
                 }.padding(.horizontal)
             }
             if editingPhoto { JournalTransformControls(value: currentTransform, locked: $locked, selected: $selectedPhoto, count: extras.count + 1) }
@@ -126,7 +145,21 @@ struct JournalEditor: View {
         }.padding(.vertical)
          .onChange(of: ink) { _ in updateInk() }
          .onChange(of: width) { _ in updateInk() }
-         .sheet(isPresented:$picking) { JournalPicker { images in if !images.isEmpty { extras = Array(images.prefix(3)); transforms = transforms.filter { $0.key == 0 }; selectedPhoto = 0 }; picking = false } }
+         .interactiveDismissDisabled()
+         .onChange(of: phase) { if $0 == .inactive && !invalidDraft { saveDraft() } }
+         .sheet(isPresented: $picking) {
+            JournalPicker { images in
+                if !images.isEmpty {
+                    if replaceExtras {
+                        extras.removeAll(); extraBytes.removeAll()
+                        transforms = transforms.filter { $0.key == 0 }
+                    }
+                    extras.append(contentsOf: images.prefix(3 - extras.count))
+                    selectedPhoto = 0
+                }
+                picking = false
+            }
+         }
     }
     private func updateInk() { canvas.tool = PKInkingTool([PKInkingTool.InkType.pen,.pencil,.marker][pen], color: UIColor(ink), width: width) }
     private func cells(_ size: CGSize) -> [CGRect] {
@@ -149,20 +182,32 @@ struct JournalEditor: View {
             }
         }.frame(width:size.width,height:size.height)
     }
-    private func saveDraft() {
+    @discardableResult private func saveDraft() -> Bool {
+        guard !invalidDraft, board.width > 0, board.height > 0 else { return false }
         do {
-            let data: [String:Any] = ["transforms": try JSONEncoder().encode(transforms), "ratio": Double(canvasRatio ?? 0), "drawing":canvas.drawing.dataRepresentation(),"note":note,"sticker":sticker,"x":Double(position.x),"y":Double(position.y),"angle":angle,"scale":noteScale,"font":fontIndex,"frame":frameStyle,"layout":layout,"paper":paper,"w":Double(board.width),"h":Double(board.height),"photo":photo.jpegData(compressionQuality:0.9) ?? Data(),"extras":extras.compactMap{$0.jpegData(compressionQuality:0.9)}]
+            guard let primary = originalBytes ?? photo.jpegData(compressionQuality: 0.95) else {
+                status = "无法编码封面"; return false
+            }
+            originalBytes = primary
+            while extraBytes.count < extras.count {
+                guard let data = extras[extraBytes.count].jpegData(compressionQuality: 0.95) else {
+                    status = "无法编码附图"; return false
+                }
+                extraBytes.append(data)
+            }
+            let data: [String:Any] = ["transforms": try JSONEncoder().encode(transforms), "ratio": Double(canvasRatio ?? 0), "drawing":canvas.drawing.dataRepresentation(),"note":note,"sticker":sticker,"x":Double(position.x),"y":Double(position.y),"angle":angle,"scale":noteScale,"font":fontIndex,"frame":frameStyle,"layout":layout,"paper":paper,"w":Double(board.width),"h":Double(board.height),"photo":primary,"extras":extraBytes,"date":captureDate,"location":captureLocation.map{[$0.coordinate.latitude,$0.coordinate.longitude]} ?? []]
             try FileManager.default.createDirectory(at:draftURL.deletingLastPathComponent(),withIntermediateDirectories:true)
             try PropertyListSerialization.data(fromPropertyList:data,format:.binary,options:0).write(to:draftURL,options:.atomic)
             status = "草稿已保存"
-        } catch { status = error.localizedDescription }
+            return true
+        } catch { status = error.localizedDescription; return false }
     }
     private func loadDraft() {
         do {
             let data = try Data(contentsOf:draftURL)
             guard let d = try PropertyListSerialization.propertyList(from:data,options:[],format:nil) as? [String:Any],
-                  let original = d["photo"] as? Data, (resumeDraft || original == photo.jpegData(compressionQuality:0.9)),
-                  let drawing = d["drawing"] as? Data else { status = "草稿与当前照片不匹配"; return }
+                  let original = d["photo"] as? Data, (resumeDraft || original == originalBytes),
+                  let drawing = d["drawing"] as? Data else { invalidDraft = true; status = "草稿与当前照片不匹配"; return }
             let oldW = d["w"] as? Double ?? 0, oldH = d["h"] as? Double ?? 0
             let restored = try PKDrawing(data:drawing)
             canvas.drawing = oldW > 0 && oldH > 0 && board.width > 0 ? restored.transformed(using:CGAffineTransform(scaleX:board.width/CGFloat(oldW),y:board.height/CGFloat(oldH))) : restored
@@ -171,14 +216,18 @@ struct JournalEditor: View {
             angle = d["angle"] as? Double ?? 0; noteScale = d["scale"] as? Double ?? 1
             fontIndex = min(3,max(0,d["font"] as? Int ?? 0)); frameStyle = d["frame"] as? Int ?? 0
             layout = d["layout"] as? Int ?? 0; paper = d["paper"] as? Bool ?? false
-            extras = (d["extras"] as? [Data] ?? []).compactMap{UIImage(data:$0)}
+            originalBytes = original
+            extraBytes = Array((d["extras"] as? [Data] ?? []).prefix(3))
+            extras = extraBytes.compactMap { UIImage(data: $0) }
+            guard extras.count == extraBytes.count else { invalidDraft = true; status = "附图损坏，已保护原稿"; return }
             transforms = (d["transforms"] as? Data).flatMap { try? JSONDecoder().decode([Int: JournalPhotoTransform].self, from: $0) } ?? [:]
             transforms = transforms.filter { $0.key >= 0 && $0.key <= extras.count }.mapValues { $0.normalized }
             let ratio = d["ratio"] as? Double ?? 0
             canvasRatio = ratio.isFinite && ratio >= 0.25 && ratio <= 4 ? CGFloat(ratio) : nil
             selectedPhoto = 0
+            invalidDraft = false
             status = "草稿已恢复"
-        } catch { status = error.localizedDescription }
+        } catch { invalidDraft = true; status = error.localizedDescription }
     }
     private func export() {
         guard board.width > 0, board.height > 0, !saving else { return }
@@ -265,50 +314,109 @@ private struct JournalPicker: UIViewControllerRepresentable {
 }
 
 
+private struct JournalRecord: Identifiable {
+    static let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    static let folder = root.appendingPathComponent("Journals", isDirectory: true)
+    let id: URL
+    let date: Date
+    let note: String
+    let cover: UIImage
+    let location: CLLocation?
+
+    static func read(_ url: URL, thumbnail: Bool) -> JournalRecord? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let dict = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let bytes = dict["photo"] as? Data else { return nil }
+        let image: UIImage?
+        if thumbnail { image = PrintFrame.thumbnail(bytes, limit: 172).map { UIImage(cgImage: $0) } }
+        else { image = UIImage(data: bytes) }
+        guard let image else { return nil }
+        let coordinates = dict["location"] as? [Double] ?? []
+        let location = coordinates.count == 2 ? CLLocation(latitude: coordinates[0], longitude: coordinates[1]) : nil
+        let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        return JournalRecord(id: url, date: dict["date"] as? Date ?? modified ?? Date(),
+                             note: dict["note"] as? String ?? "", cover: image, location: location)
+    }
+}
+
 struct JournalLibrary: View {
     @Environment(\.dismiss) private var dismiss
     @State private var picking = false
-    @State private var entry: Entry?
-    @State private var draft: UIImage?
-    private struct Entry: Identifiable {
-        let id = UUID()
-        let photo: UIImage
-        let resume: Bool
+    @State private var entry: JournalRecord?
+    @State private var records: [JournalRecord] = []
+    @State private var query = ""
+    @State private var useDay = false
+    @State private var day = Date()
+    @State private var message = ""
+    @State private var newPhoto: UIImage?
+    private var visible: [JournalRecord] {
+        records.filter { record in
+            (!useDay || Calendar.current.isDate(record.date, inSameDayAs: day)) &&
+            (query.isEmpty || record.note.localizedCaseInsensitiveContains(query))
+        }
     }
     private func refresh() {
-        let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("JournalDraft.plist")
-        guard let data = try? Data(contentsOf: url),
-              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
-              let dict = plist as? [String: Any], let photo = dict["photo"] as? Data else { draft = nil; return }
-        draft = UIImage(data: photo)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var files = (try? FileManager.default.contentsOfDirectory(at: JournalRecord.folder, includingPropertiesForKeys: nil)) ?? []
+            let legacy = JournalRecord.root.appendingPathComponent("JournalDraft.plist")
+            if FileManager.default.fileExists(atPath: legacy.path) { files.append(legacy) }
+            let drafts = files.filter { $0.pathExtension == "plist" }
+            let result = drafts.compactMap { url in autoreleasepool { JournalRecord.read(url, thumbnail: true) } }
+                .sorted { $0.date > $1.date }
+            DispatchQueue.main.async {
+                records = result
+                message = result.count < drafts.count ? "部分手账无法读取，已保留原稿" : ""
+            }
+        }
+    }
+    private func select(_ record: JournalRecord) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let full = JournalRecord.read(record.id, thumbnail: false)
+            DispatchQueue.main.async {
+                if let full { entry = full } else { message = "无法读取手账" }
+            }
+        }
+    }
+    private var entries: some View {
+        List {
+            Button { picking = true } label: { Label("从相册新建手账", systemImage: "photo.on.rectangle") }
+            Toggle("按日期查看", isOn: $useDay)
+            if useDay { DatePicker("日期", selection: $day, displayedComponents: .date).datePickerStyle(.graphical) }
+            if visible.isEmpty { Text("暂无符合条件的手账").foregroundColor(.secondary) }
+            ForEach(visible) { record in
+                Button { select(record) } label: {
+                    HStack {
+                        Image(uiImage: record.cover).resizable().scaledToFill().frame(width: 64, height: 64)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                        VStack(alignment: .leading) {
+                            Text(record.date.formatted(date: .abbreviated, time: .shortened)).font(.headline)
+                            Text(record.note.isEmpty ? "无标题" : record.note).lineLimit(2).foregroundColor(.secondary)
+                        }
+                    }
+                }
+            }
+            if !message.isEmpty { Text(message) }
+            Text("仅存储在此设备 · 未启用 iCloud 同步").font(.caption).foregroundColor(.secondary)
+        }.modifier(SoftCameraEdges())
     }
     var body: some View {
         NavigationView {
-            List {
-                Button { picking = true } label: { Label("从相册新建手账", systemImage: "photo.on.rectangle") }
-                if let draft = draft {
-                    Button { entry = Entry(photo: draft, resume: true) } label: {
-                        HStack {
-                            Image(uiImage: draft).resizable().scaledToFill().frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 12))
-                            Label("继续上次草稿", systemImage: "pencil")
-                        }
-                    }
-                } else { Text("暂无保存的草稿").foregroundColor(.secondary) }
-            }
-            .navigationTitle("影像手账")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+            entries.navigationTitle("影像手账").searchable(text: $query, prompt: "搜索笔记或 #标签")
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
         }.navigationViewStyle(.stack)
         .onAppear { refresh() }
-        .sheet(isPresented: $picking, onDismiss: { }) {
-            JournalPicker { images in
-                picking = false
-                if let photo = images.first {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { entry = Entry(photo: photo, resume: false) }
-                }
+        .sheet(isPresented: $picking, onDismiss: {
+            if let photo = newPhoto {
+                entry = JournalRecord(id: JournalRecord.folder.appendingPathComponent(UUID().uuidString + ".plist"),
+                                      date: Date(), note: "", cover: photo, location: nil)
+                newPhoto = nil
             }
+        }) {
+            JournalPicker { images in newPhoto = images.first; picking = false }
         }
         .sheet(item: $entry, onDismiss: refresh) { item in
-            JournalEditor(photo: item.photo, captureDate: Date(), captureLocation: nil, resumeDraft: item.resume)
+            JournalEditor(photo: item.cover, captureDate: item.date, captureLocation: item.location,
+                          resumeDraft: FileManager.default.fileExists(atPath: item.id.path), existingURL: item.id)
         }
     }
 }
