@@ -1446,40 +1446,8 @@ struct CameraScreen: View {
                     .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 if showPalette && showColorFineTune {
-                    VStack(spacing: 8) {
-                        HStack {
-                            Text("影调 \(Int(tone * 100))  色彩 \(Int(chroma * 100))").font(.caption.monospacedDigit())
-                            Spacer()
-                            Button { tone = 0; chroma = 0; strength = 1 } label: { Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44) }.accessibilityLabel("重置调色")
-                        }
-                        GeometryReader { geo in
-                            let w = geo.size.width
-                            let h = geo.size.height
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 16).fill(.regularMaterial)
-                                Path { p in
-                                    for i in 1..<8 {
-                                        let x = w * CGFloat(i) / 8
-                                        let y = h * CGFloat(i) / 8
-                                        p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: h))
-                                        p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: w, y: y))
-                                    }
-                                }.stroke(.white.opacity(0.15), lineWidth: 0.5)
-                                Circle().fill(.white).frame(width: 20, height: 20)
-                                    .position(x: 10 + (w - 20) * CGFloat((chroma + 1) / 2), y: 10 + (h - 20) * CGFloat((1 - tone) / 2))
-                            }.clipShape(RoundedRectangle(cornerRadius: 16))
-                            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                                let usableWidth: CGFloat = max(1.0, w - 20.0)
-                                let usableHeight: CGFloat = max(1.0, h - 20.0)
-                                let normalizedX: Double = Double((v.location.x - 10.0) / usableWidth)
-                                let normalizedY: Double = Double((v.location.y - 10.0) / usableHeight)
-                                chroma = min(1.0, max(-1.0, normalizedX * 2.0 - 1.0))
-                                tone = min(1.0, max(-1.0, 1.0 - normalizedY * 2.0))
-                            })
-                        }.frame(height: sideControls ? 76 : 110)
-                        Slider(value: $strength, in: 0...1).accessibilityLabel("风格强度")
-                    }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
-                    .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
+                    FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: sideControls)
+                        .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 if showPalette && !videoMode && !dual && !camera.liveEnabled {
                 VStack(spacing: 6) {
@@ -2018,5 +1986,54 @@ private struct FinneraTutorial: View {
         default:
             EmptyView()
         }
+    }
+}
+
+
+private struct FinneraColorFineTune: View {
+    @Binding var tone: Double
+    @Binding var chroma: Double
+    @Binding var strength: Double
+    let compact: Bool
+    private var valueLabel: String {
+        let t = Int(tone * 100.0)
+        let c = Int(chroma * 100.0)
+        return "影调 \(t)  色彩 \(c)"
+    }
+    var body: some View {
+                    VStack(spacing: 8) {
+                        HStack {
+                            Text(valueLabel).font(.caption.monospacedDigit())
+                            Spacer()
+                            Button { tone = 0; chroma = 0; strength = 1 } label: { Image(systemName: "arrow.counterclockwise").frame(width: 44, height: 44) }.accessibilityLabel("重置调色")
+                        }
+                        GeometryReader { geo in
+                            let w = geo.size.width
+                            let h = geo.size.height
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 16).fill(.regularMaterial)
+                                Path { p in
+                                    for i in 1..<8 {
+                                        let x = w * CGFloat(i) / 8
+                                        let y = h * CGFloat(i) / 8
+                                        p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: h))
+                                        p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: w, y: y))
+                                    }
+                                }.stroke(.white.opacity(0.15), lineWidth: 0.5)
+                                Circle().fill(.white).frame(width: 20, height: 20)
+                                    .position(x: 10 + (w - 20) * CGFloat((chroma + 1) / 2), y: 10 + (h - 20) * CGFloat((1 - tone) / 2))
+                            }.clipShape(RoundedRectangle(cornerRadius: 16))
+                            .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                                let usableWidth: CGFloat = max(1.0, w - 20.0)
+                                let usableHeight: CGFloat = max(1.0, h - 20.0)
+                                let normalizedX: Double = Double((v.location.x - 10.0) / usableWidth)
+                                let normalizedY: Double = Double((v.location.y - 10.0) / usableHeight)
+                                chroma = min(1.0, max(-1.0, normalizedX * 2.0 - 1.0))
+                                tone = min(1.0, max(-1.0, 1.0 - normalizedY * 2.0))
+                            })
+                        }.frame(height: compact ? 76 : 110)
+                        Slider(value: $strength, in: 0...1).accessibilityLabel("风格强度")
+                    }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
+                    
     }
 }
