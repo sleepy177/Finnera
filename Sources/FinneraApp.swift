@@ -1,6 +1,8 @@
 import AVKit
 import PencilKit
 import PhotosUI
+import CoreLocation
+import ImageIO
 import SwiftUI
 import AVFoundation
 import Photos
@@ -273,8 +275,29 @@ enum FilmResponse {
     }
 }
 
+final class CaptureLocation: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    override init() { super.init(); manager.delegate = self; manager.desiredAccuracy = kCLLocationAccuracyHundredMeters }
+    func enable(_ enabled: Bool) {
+        if !enabled { manager.stopUpdatingLocation(); return }
+        if manager.authorizationStatus == .notDetermined { manager.requestWhenInUseAuthorization() }
+        else if manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways { manager.startUpdatingLocation() }
+    }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if UserDefaults.standard.bool(forKey:"finnera.location.enabled") { enable(true) }
+    }
+    var current: CLLocation? {
+        guard UserDefaults.standard.bool(forKey:"finnera.location.enabled"), let l = manager.location, abs(l.timestamp.timeIntervalSinceNow) < 60, l.horizontalAccuracy >= 0 else { return nil }
+        return l
+    }
+}
 final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureFileOutputRecordingDelegate {
     let session = AVCaptureSession()
+    let captureLocation = CaptureLocation()
+    @Published private(set) var shotDate = Date()
+    @Published private(set) var shotLocation: CLLocation?
+    var shotProperties: [String:Any] { guard let data = original ?? photo, let source = CGImageSourceCreateWithData(data as CFData,nil) else { return [:] }; return CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] ?? [:] }
+    var shotModel: String { (shotProperties[kCGImagePropertyTIFFDictionary as String] as? [String:Any])?[kCGImagePropertyTIFFModel as String] as? String ?? UIDevice.current.model }
     private let queue = DispatchQueue(label: "finnera.capture")
     private let output = AVCapturePhotoOutput()
     @Published var liveEnabled = false
@@ -342,6 +365,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     func acceptDualPhoto(_ data: Data) {
         guard !unsaved else { message = "请先处理上一张照片"; return }
+        shotDate = Date(); shotLocation = captureLocation.current
         photo = data; original = data; unsaved = true
         do { try persistDraft(data, original: data) } catch { message = error.localizedDescription }
     }
@@ -421,13 +445,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private static var draftURL: URL { FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("FinneraDraft.plist") }
     override init() {
         super.init()
+        captureLocation.enable(UserDefaults.standard.bool(forKey:"finnera.location.enabled"))
         if FileManager.default.fileExists(atPath: Self.movieDraftURL.path) { pendingMovie = Self.movieDraftURL }
         if let data = try? Data(contentsOf: Self.draftURL), let draft = try? PropertyListDecoder().decode([String: Data].self, from: data), let image = draft["photo"] {
+            if let d = draft["date"], let dates = try? PropertyListDecoder().decode([Date].self,from:d), let date = dates.first { shotDate = date }
+            if let d = draft["location"], let c = try? PropertyListDecoder().decode([Double].self,from:d), c.count == 2 { shotLocation = CLLocation(latitude:c[0],longitude:c[1]) }
             photo = image; original = draft["original"]; unsaved = true; pairedDraft = draft["live"] != nil && FileManager.default.fileExists(atPath: Self.liveURL.path)
         }
     }
     private func persistDraft(_ image: Data, original: Data?) throws {
         var draft = ["photo": image]
+        draft["date"] = try? PropertyListEncoder().encode([shotDate])
+        if let l = shotLocation { draft["location"] = try? PropertyListEncoder().encode([l.coordinate.latitude,l.coordinate.longitude]) }
         if pairedDraft { draft["live"] = Data([1]) }
         if let original = original { draft["original"] = original }
         let url = Self.draftURL
@@ -631,6 +660,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?) {
         guard ready, !busy, !switching, !recording else { return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
+        shotDate = Date(); shotLocation = captureLocation.current
         busy = true; message = ""
         let useFlash = flash
         let useLive = liveEnabled
@@ -726,9 +756,31 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if d.isExposurePointOfInterestSupported && d.isExposureModeSupported(.continuousAutoExposure) && !manual { d.exposurePointOfInterest = point; d.exposureMode = .continuousAutoExposure }
         }
     }
+    private func metadataJPEG(_ data: Data) -> Data {
+        guard let source = CGImageSourceCreateWithData(data as CFData,nil), let type = CGImageSourceGetType(source) else { return data }
+        let buffer = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(buffer,type,1,nil) else { return data }
+        var properties = CGImageSourceCopyPropertiesAtIndex(source,0,nil) as? [String:Any] ?? [:]
+        let originalProps = shotProperties
+        for key in [kCGImagePropertyTIFFDictionary,kCGImagePropertyExifDictionary] {
+            if let value = originalProps[key as String] { properties[key as String] = value }
+        }
+        var tiff = properties[kCGImagePropertyTIFFDictionary as String] as? [String:Any] ?? [:]
+        tiff[kCGImagePropertyTIFFModel as String] = shotModel
+        tiff[kCGImagePropertyTIFFMake as String] = "Apple"
+        tiff.removeValue(forKey:kCGImagePropertyTIFFOrientation as String)
+        properties[kCGImagePropertyTIFFDictionary as String] = tiff
+        if let l = shotLocation {
+            properties[kCGImagePropertyGPSDictionary as String] = [kCGImagePropertyGPSLatitude as String:abs(l.coordinate.latitude),kCGImagePropertyGPSLatitudeRef as String:l.coordinate.latitude >= 0 ? "N":"S",kCGImagePropertyGPSLongitude as String:abs(l.coordinate.longitude),kCGImagePropertyGPSLongitudeRef as String:l.coordinate.longitude >= 0 ? "E":"W"]
+        } else { properties.removeValue(forKey:kCGImagePropertyGPSDictionary as String) }
+        CGImageDestinationAddImageFromSource(dest,source,0,properties as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? buffer as Data : data
+    }
     func save() {
         guard let data = photo, unsaved, !busy else { return }
         let paired = pairedDraft ? Self.liveURL : nil
+        let date = shotDate, location = shotLocation
+        let export = paired == nil ? metadataJPEG(data) : data
         busy = true
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
             guard status == .authorized || status == .limited else {
@@ -736,7 +788,8 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
             PHPhotoLibrary.shared().performChanges {
                 let request = PHAssetCreationRequest.forAsset()
-                request.addResource(with: .photo, data: data, options: nil)
+                request.creationDate = date; request.location = location
+                request.addResource(with: .photo, data: export, options: nil)
                 if let paired = paired { request.addResource(with: .pairedVideo, fileURL: paired, options: nil) }
             } completionHandler: { success, error in
                 DispatchQueue.main.async {
@@ -1070,6 +1123,8 @@ final class CameraLevel: ObservableObject {
 struct CameraScreen: View {
     @StateObject private var camera = Camera()
     @State private var showJournal = false
+    @AppStorage("finnera.location.enabled") private var locationEnabled = false
+    @State private var showPhotoInfo = false
     @StateObject private var dualCapture = DualCaptureBridge()
     @StateObject private var level = CameraLevel()
     @AppStorage("finnera.level.enabled") private var showLevel = false
@@ -1265,7 +1320,8 @@ struct CameraScreen: View {
                         } else {
                             Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
                         }
-                        Toggle("构图网格", isOn: $grid)
+                        Toggle("记录拍摄位置", isOn: $locationEnabled).onChange(of:locationEnabled) { camera.captureLocation.enable($0) }
+                    Toggle("构图网格", isOn: $grid)
                         Toggle("水平仪", isOn: $showLevel)
                         Toggle("亮度直方图", isOn: $showHistogram)
                     } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
@@ -1475,9 +1531,21 @@ struct CameraScreen: View {
                 if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
                     Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: .infinity)
                 }
+                if showPhotoInfo {
+                    VStack(alignment:.leading,spacing:8) {
+                        Text(camera.shotDate.formatted(date:.long,time:.shortened)).font(.headline)
+                        Text(camera.shotModel)
+                        if let exif = camera.shotProperties[kCGImagePropertyExifDictionary as String] as? [String:Any] {
+                            Text([exif[kCGImagePropertyExifLensModel as String].map{String(describing:$0)},exif[kCGImagePropertyExifFNumber as String].map{"ƒ/"+String(describing:$0)},exif[kCGImagePropertyExifExposureTime as String].map{String(describing:$0)+" s"},exif[kCGImagePropertyExifISOSpeedRatings as String].map{"ISO "+String(describing:$0)}].compactMap{$0}.joined(separator:" · ")).font(.caption)
+                        }
+                        if let l = camera.shotLocation { Text(String(format:"%.5f, %.5f",l.coordinate.latitude,l.coordinate.longitude)).font(.caption) }
+                        else { Text("无拍摄位置").foregroundColor(.secondary) }
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding()
+                }
                 HStack {
                     Button("删除", role: .destructive) { confirmDiscard = true }.disabled(camera.busy)
                     Spacer()
+                    Button { showPhotoInfo.toggle() } label: { Image(systemName:"info.circle") }
                     Button("影像手账") { showJournal = true }.disabled(camera.photo == nil || camera.busy)
                     Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
                 }.padding()
