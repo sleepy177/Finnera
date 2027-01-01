@@ -1542,17 +1542,56 @@ struct CameraScreen: View {
             controlOverlay
         }
     }
-    var body: some View {
-        cameraLayers.sheet(isPresented: $showJournalLibrary) { JournalLibrary() }.sheet(isPresented: $showPhoto) {
-                photoSheet
-        }.sheet(isPresented: $showBodies) {
-                bodyPicker
-        }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true; if scenePhase == .active && !dual { camera.start() } }) {
-            FinneraTutorial(page:$tutorialPage, camera:camera, selectedLook:look, selectedStrength:strength, selectedTone:tone, selectedChroma:chroma) { tutorialDone = true; showTutorial = false }
-        }.onChange(of: showHistogram) { camera.setHistogramEnabled($0) }.onChange(of: showLevel) { enabled in if enabled && scenePhase == .active { level.start() } else { level.stop() } }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: dualCapture.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if showLevel { level.start() }; if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { level.stop(); cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
-            if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
-            else if phase == .active { if showLevel { level.start() }; if tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() } }
+    private var presentedCamera: some View {
+        cameraLayers
+            .sheet(isPresented: $showJournalLibrary) { JournalLibrary() }
+            .sheet(isPresented: $showPhoto) { photoSheet }
+            .sheet(isPresented: $showBodies) { bodyPicker }
+            .fullScreenCover(isPresented: $showTutorial, onDismiss: tutorialDismissed) { tutorialContent }
+    }
+    private var tutorialContent: some View {
+        FinneraTutorial(page: $tutorialPage, camera: camera, selectedLook: look, selectedStrength: strength, selectedTone: tone, selectedChroma: chroma) {
+            tutorialDone = true
+            showTutorial = false
         }
+    }
+    private func tutorialDismissed() {
+        tutorialDone = true
+        if scenePhase == .active && !dual { camera.start() }
+    }
+    private var monitoredCamera: some View {
+        presentedCamera
+            .onChange(of: showHistogram) { camera.setHistogramEnabled($0) }
+            .onChange(of: showLevel) { enabled in
+                if enabled && scenePhase == .active { level.start() } else { level.stop() }
+            }
+            .onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }
+            .onChange(of: dualCapture.recording) { active in recordingStarted = active ? Date() : nil }
+    }
+    private var colorMonitoredCamera: some View {
+        monitoredCamera
+            .onChange(of: look) { _ in refreshLiveLook() }
+            .onChange(of: strength) { _ in refreshLiveLook() }
+            .onChange(of: tone) { _ in refreshLiveLook() }
+            .onChange(of: chroma) { _ in refreshLiveLook() }
+    }
+    var body: some View {
+        colorMonitoredCamera
+            .animation(motion, value: bodyStyle)
+            .animation(motion, value: grid)
+            .preferredColorScheme(.dark)
+            .onAppear {
+                if showLevel { level.start() }
+                if !tutorialDone { showTutorial = true } else { camera.start() }
+            }
+            .onDisappear { level.stop(); cancelCountdown(); camera.stop() }
+            .onChange(of: scenePhase) { phase in
+                if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
+                else if phase == .active {
+                    if showLevel { level.start() }
+                    if tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() }
+                }
+            }
     }
 }
 struct CameraButton: ViewModifier {
