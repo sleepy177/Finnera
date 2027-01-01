@@ -1431,6 +1431,8 @@ struct CameraScreen: View {
     @StateObject private var camera = Camera()
     @State private var showJournal = false
     @State private var showJournalLibrary = false
+    @State private var showLibrary = false
+    @Namespace private var origin
     @AppStorage("finnera.location.enabled") private var locationEnabled = false
     @State private var showPhotoInfo = false
     @StateObject private var dualCapture = DualCaptureBridge()
@@ -1544,8 +1546,13 @@ struct CameraScreen: View {
     private func captureDock(vertical: Bool) -> some View {
         AnyCameraStack(vertical: vertical) {
             if let image = camera.thumbnail {
-                        Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
-                    } else { Color.clear.frame(width: 44, height: 44) }
+                        Image(decorative: image, scale: 1).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { if !camera.recording && !dualCapture.recording { showPhoto = true } }.accessibilityLabel("查看照片")
+                            .modifier(PhotoOrigin(space: origin))
+                    } else {
+                        Button { showLibrary = true } label: { Image(systemName: "photo.on.rectangle").frame(width: 44, height: 44) }
+                            .disabled(camera.recording || dualCapture.recording || camera.busy || dual)
+                            .accessibilityLabel("相册")
+                    }
                     Spacer(minLength: 8)
                     Button { if dual { if videoMode { if camera.pendingMovie == nil { dualCapture.view?.toggleMovie() } else { camera.message = "请先保存上一段录像" } } else if !camera.unsaved { dualCapture.view?.takePhoto() } else { camera.message = "请先处理上一张照片" } } else if videoMode { camera.toggleRecording() } else { triggerShutter() } } label: {
                         Circle().fill(videoMode ? Color.red : bodyStyle.accent).frame(width: 62, height: 62).overlay { if camera.recording || dualCapture.recording { RoundedRectangle(cornerRadius: 5).fill(.white).frame(width: 24, height: 24) } }.padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
@@ -1771,6 +1778,7 @@ struct CameraScreen: View {
                             Menu("录像分辨率") { ForEach(camera.videoPresets, id: \.self) { quality in Button { camera.videoQuality = quality; camera.setVideoMode(true, quality: quality) } label: { if camera.videoQuality == quality { Label(quality, systemImage: "checkmark") } else { Text(quality) } } } }
                             }
                         }
+                        Button("相册") { showLibrary = true }.disabled(dual)
                         Button("影像手账") { showJournalLibrary = true }
                         Toggle("记录拍摄位置", isOn: $locationEnabled).onChange(of:locationEnabled) { camera.captureLocation.enable($0) }
                     Toggle("构图网格", isOn: $grid)
@@ -1927,7 +1935,8 @@ struct CameraScreen: View {
     private var presentedCamera: some View {
         cameraLayers
             .sheet(isPresented: $showJournalLibrary) { JournalLibrary() }
-            .sheet(isPresented: $showPhoto) { photoSheet }
+            .sheet(isPresented: $showLibrary) { MediaLibrary() }
+            .sheet(isPresented: $showPhoto) { photoSheet.modifier(PhotoDestination(space: origin)) }
             .sheet(isPresented: $showBodies) { bodyPicker }
             .fullScreenCover(isPresented: $showTutorial, onDismiss: tutorialDismissed) { tutorialContent }
     }
@@ -1943,6 +1952,11 @@ struct CameraScreen: View {
     }
     private var monitoredCamera: some View {
         presentedCamera
+            .onChange(of: showLibrary) { visible in
+                cancelCountdown()
+                if visible { camera.stop() }
+                else if scenePhase == .active && !dual { camera.start() }
+            }
             .onChange(of: animatePrint) { if !$0 { camera.cancelDevelopment() } }
             .onChange(of: videoMode) { _ in camera.cancelDevelopment() }
             .onChange(of: showHistogram) { camera.setHistogramEnabled($0) }
@@ -1979,7 +1993,7 @@ struct CameraScreen: View {
                 if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
                 else if phase == .active {
                     if showLevel { level.start() }
-                    if tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() }
+                    if tutorialDone && !showTutorial && !showLibrary && !dual && !dualChanging { camera.start() }
                 }
             }
     }

@@ -41,6 +41,7 @@ jobs:
           test -f Payload/Finnera.app/Finnera
           zip -qr Finnera.ipa Payload
           unzip -t Finnera.ipa
+          python3 Tests/check_ipa.py Finnera.ipa
       - uses: actions/upload-artifact@v4
         with:
           name: Finnera-IPA

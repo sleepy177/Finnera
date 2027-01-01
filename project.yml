@@ -15,6 +15,7 @@ targets:
         INFOPLIST_KEY_NSLocationWhenInUseUsageDescription: "经你允许，在拍摄照片时记录拍摄地点"
         INFOPLIST_KEY_NSMicrophoneUsageDescription: 为录像录制声音
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: 保存照片与视频
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: 浏览、收藏和管理你授权的照片与视频
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         TARGETED_DEVICE_FAMILY: "1"

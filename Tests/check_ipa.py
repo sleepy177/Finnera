@@ -1,0 +1,32 @@
+"""Inspect the exact unsigned archive uploaded for sideloading."""
+from pathlib import Path
+import hashlib, io, plistlib, struct, sys, wave, zipfile
+
+path = Path(sys.argv[1])
+with zipfile.ZipFile(path) as archive:
+    assert archive.testzip() is None
+    root = 'Payload/Finnera.app/'
+    def read(name):
+        data = archive.read(root + name)
+        assert data, name
+        return data
+    info = plistlib.loads(read('Info.plist'))
+    assert info['CFBundleIdentifier'] == 'com.sleepy177.finnera'
+    assert info['MinimumOSVersion'] == '15.0' and info['UIDeviceFamily'] == [1]
+    assert info['CFBundleSupportedPlatforms'] == ['iPhoneOS']
+    assert info['CFBundleIcons']['CFBundlePrimaryIcon']['CFBundleIconName'] == 'AppIcon'
+    for key in ('Camera', 'Microphone', 'PhotoLibrary', 'PhotoLibraryAdd', 'LocationWhenInUse'):
+        assert info['NS' + key + 'UsageDescription']
+    icon = read('AppIcon60x60@2x.png')
+    assert struct.unpack('>II', icon[16:24]) == (120, 120)
+    assert len(read('Assets.car')) > 1024
+    binary = read(info['CFBundleExecutable'])
+    assert struct.unpack_from('<II', binary) == (0xfeedfacf, 0x0100000c)
+    assert root + '_CodeSignature/CodeResources' not in archive.namelist()
+    for name in ['Compact.wav', 'Film.wav', 'Panorama.wav']:
+        audio = read(name)
+        assert audio == (Path('Sources/Sounds') / name).read_bytes()
+        with wave.open(io.BytesIO(audio)) as sound:
+            assert sound.getnchannels() == 1 and sound.getframerate() == 44100
+            print(name, round(sound.getnframes()/44100, 2))
+    print('Verified device IPA:', info['DTSDKName'], 'arm64', info['MinimumOSVersion'], hashlib.sha256(path.read_bytes()).hexdigest())
