@@ -2,51 +2,6 @@ import SwiftUI
 import CoreImage
 import ImageIO
 
-struct Recipe: Codable, Equatable {
-    var look: Look = .natural
-    var strength = 1.0
-    var tone = 0.0
-    var chroma = 0.0
-    var ratio: CGFloat?
-    var portrait = PortraitSettings()
-    var turns = 0
-    var ev = 0.0, contrast = 1.0, highlights = 1.0, shadows = 0.0
-    var temperature = 6500.0, tint = 0.0, sharpness = 0.0
-    var grain = 0.0, vignette = 0.0, bloom = 0.0
-
-    func process(_ source: CIImage) -> CIImage {
-        let raw = source.oriented([CGImagePropertyOrientation.up, .right, .down, .left][turns % 4])
-        let frame = ratio.map { raw.cropped(to: Framing.crop(raw.extent, ratio: $0)) } ?? raw
-        var image = PortraitRenderer().render(frame, settings: portrait, live: false)
-        if ev != 0 { image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: ev]) }
-        if highlights != 1 || shadows != 0 {
-            image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
-                "inputHighlightAmount": highlights, "inputShadowAmount": shadows])
-        }
-        if temperature != 6500 || tint != 0 {
-            image = image.applyingFilter("CITemperatureAndTint", parameters: [
-                "inputNeutral": CIVector(x: 6500, y: 0), "inputTargetNeutral": CIVector(x: temperature, y: tint)])
-        }
-        if contrast != 1 { image = image.applyingFilter("CIColorControls", parameters: [kCIInputContrastKey: contrast]) }
-        image = look.process(image, strength: strength, tone: tone, chroma: chroma)
-        if sharpness > 0 { image = image.applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: sharpness]) }
-        if grain > 0 { image = Emulsion.texture(image, digital: false, amount: grain) }
-        if vignette > 0 { image = image.applyingFilter("CIVignette", parameters: [kCIInputIntensityKey: vignette]) }
-        if bloom > 0 {
-            image = image.clampedToExtent().applyingFilter("CIBloom", parameters: [
-                kCIInputRadiusKey: max(frame.extent.width, frame.extent.height) / 180, kCIInputIntensityKey: bloom])
-        }
-        return image.cropped(to: frame.extent)
-    }
-
-    func render(_ data: Data) -> Data? {
-        if self == Recipe() { return data }
-        guard let raw = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return nil }
-        return Look.context.jpegRepresentation(of: process(raw), colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
-            options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.97])
-    }
-}
-
 struct DevelopView: View {
     let original: Data
     @State var recipe: Recipe

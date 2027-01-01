@@ -2,7 +2,9 @@ import CoreImage
 
 enum Emulsion {
     private static let noise = CIFilter(name: "CIRandomGenerator")?.outputImage
-    static func texture(_ input: CIImage, digital: Bool, amount: CGFloat) -> CIImage {
+    static func texture(_ input: CIImage, digital: Bool, amount: CGFloat, seed: UInt32 = 0) -> CIImage {
+        guard amount.isFinite, amount > 0 else { return input }
+        let amount = min(1, amount)
         let bounds = input.extent
         let scale = max(bounds.width, bounds.height) / 3000
         var base = input
@@ -26,8 +28,11 @@ enum Emulsion {
                 "inputRedCoefficients": weights, "inputGreenCoefficients": weights, "inputBlueCoefficients": weights])
             .applyingFilter("CIColorClamp")
         let pitch = max(1, scale * (digital ? 1.7 : 1.18))
+        // The phase belongs to the exposure. Reopening the same edit does not roll new grain.
+        let phaseX = CGFloat(seed & 0xffff) / 64
+        let phaseY = CGFloat(seed >> 16) / 64
         let grain = noise.transformed(by: CGAffineTransform(scaleX: pitch, y: pitch)
-            .translatedBy(x: CGFloat.random(in: 0...1024), y: CGFloat.random(in: 0...1024)))
+            .translatedBy(x: phaseX, y: phaseY))
             .cropped(to: bounds)
             .applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: digital ? 1.2 : 0.06])
             .applyingFilter("CIColorMatrix", parameters: [

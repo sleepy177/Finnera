@@ -37,8 +37,14 @@ jobs:
           xcrun swiftc -parse Sources/*.swift
           xcrun swiftc Sources/Framing.swift Sources/Emulsion.swift Sources/MovieRecorder.swift Tests/main.swift -o "$RUNNER_TEMP/framing"
           "$RUNNER_TEMP/framing"
+      - name: Audit 50 looks and develop/export on native Core Image
+        run: |
+          xcrun swiftc -O Sources/Framing.swift Sources/GradeMap.swift Sources/Emulsion.swift Sources/Looks.swift Sources/Portrait.swift Sources/Recipe.swift Tests/ImagingTests.swift -o "$RUNNER_TEMP/imaging"
+          CHART_PATH="$RUNNER_TEMP/SDR-chart.png" "$RUNNER_TEMP/imaging"
       - name: Test local archive and board recovery
         run: |
+          xcrun swiftc -O Sources/GradeMap.swift Tests/GradeMapTests.swift -o "$RUNNER_TEMP/grade"
+          "$RUNNER_TEMP/grade"
           xcrun swiftc Sources/StudioGeometry.swift Sources/Framing.swift Tests/StudioGeometryTests.swift -o "$RUNNER_TEMP/geometry"
           "$RUNNER_TEMP/geometry"
           xcrun swiftc Sources/MediaStore.swift Tests/MediaStoreTests.swift -o "$RUNNER_TEMP/media"
@@ -65,6 +71,13 @@ jobs:
           zip -qr Finnera.ipa Payload
           unzip -t Finnera.ipa
           python3 Tests/check_ipa.py Finnera.ipa
+      - name: Attach the reproducible test chart
+        if: github.event_name == 'workflow_dispatch' && inputs.package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Finnera-TestChart
+          path: ${{ runner.temp }}/SDR-chart.png
+          if-no-files-found: error
       - name: Attach the generated project for source delivery
         if: github.event_name == 'workflow_dispatch' && inputs.package
         uses: actions/upload-artifact@v4

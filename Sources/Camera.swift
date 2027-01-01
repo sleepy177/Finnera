@@ -284,7 +284,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     private let videoOutput = AVCaptureVideoDataOutput()
     private let previewQueue = DispatchQueue(label: "finnera.live-filter", qos: .userInitiated)
-    private let previewContext = CIContext(options: [.cacheIntermediates: false])
+    private let previewContext = Look.makeContext()
     @Published var portrait = PortraitSettings()
     private let portraitRenderer = PortraitRenderer()
     @Published var monitoring = Monitoring()
@@ -323,7 +323,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         let small = image.transformed(by: CGAffineTransform(translationX: -e.minX, y: -e.minY)).transformed(by: CGAffineTransform(scaleX: 64 / e.width, y: 64 / e.height))
         var pixels = [UInt8](repeating: 0, count: 64 * 64 * 4)
         pixels.withUnsafeMutableBytes { bytes in
-            if let base = bytes.baseAddress { previewContext.render(small, toBitmap: base, rowBytes: 64 * 4, bounds: CGRect(x: 0, y: 0, width: 64, height: 64), format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()) }
+            if let base = bytes.baseAddress { previewContext.render(small, toBitmap: base, rowBytes: 64 * 4, bounds: CGRect(x: 0, y: 0, width: 64, height: 64), format: .RGBA8, colorSpace: Look.sRGB) }
         }
         var bins = [CGFloat](repeating: 0, count: 32)
         for i in stride(from: 0, to: pixels.count, by: 4) {

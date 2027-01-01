@@ -29,13 +29,18 @@ enum Look: String, CaseIterable, Codable {
         case .cinema, .street: return "电影"
         }
     }
-    static let context = CIContext()
-    func process(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool = false) -> CIImage {
+    static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    static let linear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+    static func makeContext() -> CIContext {
+        CIContext(options: [.workingColorSpace: linear, .outputColorSpace: sRGB, .cacheIntermediates: false])
+    }
+    static let context = makeContext()
+    func process(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool = false, seed: UInt32 = 0) -> CIImage {
         let a = strength.isFinite ? min(max(strength, 0), 1) : 0
         guard a > 0 else { return raw }
         let t = tone.isFinite ? min(max(tone, -1), 1) : 0
         let c = chroma.isFinite ? min(max(chroma, -1), 1) : 0
-        let graded = fullLook(raw, strength: 1, tone: t, chroma: c, preview: preview)
+        let graded = fullLook(raw, strength: 1, tone: t, chroma: c, preview: preview, seed: seed)
         let target = IndependentColorResponse.apply(graded, look: self)
         guard a < 1 else { return target }
         let blend = CIFilter.dissolveTransition()
@@ -59,7 +64,7 @@ enum Look: String, CaseIterable, Codable {
         curve.point4 = CGPoint(x: 1, y: 1)
         return (curve.outputImage ?? image).cropped(to: image.extent)
     }
-    private func fullLook(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool) -> CIImage {
+    private func fullLook(_ raw: CIImage, strength: Double, tone: Double, chroma: Double, preview: Bool, seed: UInt32) -> CIImage {
         guard strength > 0, self != .natural || tone != 0 || chroma != 0 else { return raw }
         if let base = stockBase {
             let profiles: [(Float, Float, Float, CGFloat, CGFloat, CGFloat, CGFloat)] = [
@@ -106,7 +111,7 @@ enum Look: String, CaseIterable, Codable {
             guard profiles.indices.contains(index) else { return raw }
             let p = profiles[index]
             let a = Float(min(max(strength,0),1))
-            let result = base.fullLook(raw, strength: 1, tone: 0, chroma: 0, preview: preview)
+            let result = base.fullLook(raw, strength: 1, tone: 0, chroma: 0, preview: preview, seed: seed)
             let grade = CIFilter.colorControls()
             grade.inputImage = result
             grade.saturation = 1 + (p.0 - 1) * a
@@ -191,7 +196,7 @@ enum Look: String, CaseIterable, Codable {
             vignette.intensity = 0.45 * amount
             vignette.radius = 1.2
             result = vignette.outputImage ?? result
-            result = Emulsion.texture(result, digital: self == .ccd, amount: CGFloat(amount))
+            result = Emulsion.texture(result, digital: self == .ccd, amount: CGFloat(amount), seed: seed)
         }
         if [.cinema, .negative, .portrait, .vintage, .street].contains(self) {
             let grade = CIFilter.colorControls()
@@ -294,8 +299,8 @@ private enum IndependentColorResponse {
     }
 }
 
-// Independent RGB response, cached 33^3 cube. The density endpoints are
-// approximate readings of Kodak E-4046A; the display mapping is provisional.
+// Authored negative response. The density model and cross-channel mix are not
+// calibration data for a named stock. Cache the 33³ SDR cube per endpoint.
 enum FilmResponse {
     private static let gentle = cube(vivid: false)
     private static let vivid = cube(vivid: true)
@@ -303,7 +308,7 @@ enum FilmResponse {
         let n = 33
         var values = [Float]()
         values.reserveCapacity(n*n*n*4)
-        // E-4050 approximate graph endpoints; interior shape and scan transform are modeled.
+        // Relative density limits shape the toe and roll-off in this creative look.
         let base: [Float] = [0.22, 0.65, 0.85]
         let maximum: [Float] = [2.00, 2.45, 3.05]
         func density(_ exposure: Float, _ channel: Int) -> Float {
@@ -325,9 +330,18 @@ enum FilmResponse {
             // Preserve scene midtones; the provisional scanner curve otherwise lifts them excessively.
             return min(1, max(0, x * 0.80 + normalized * 0.20))
         }
+        // Factor the separable response into 99 evaluations instead of recomputing it
+        // for each channel of every node. Rows of the dye mix sum to one.
+        let curves: [[Float]] = (0..<3).map { channel in
+            (0..<n).map { scan(Float($0) / Float(n - 1), channel) }
+        }
+        let cross: Float = vivid ? 0.018 : 0.032
         for b in 0..<n { for g in 0..<n { for r in 0..<n {
-            let rf = Float(r)/Float(n-1), gf = Float(g)/Float(n-1), bf = Float(b)/Float(n-1)
-            values += [scan(rf,0),scan(gf,1),scan(bf,2),1]
+            let red = curves[0][r], green = curves[1][g], blue = curves[2][b]
+            values.append(red * (1 - cross) + green * cross)
+            values.append(green * (1 - cross) + (red + blue) * 0.5 * cross)
+            values.append(blue * (1 - cross) + green * cross)
+            values.append(1)
         }}}
         return values.withUnsafeBufferPointer { Data(buffer: $0) }
     }

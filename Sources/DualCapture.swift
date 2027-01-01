@@ -19,7 +19,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     private let rearOutput = AVCaptureVideoDataOutput(), frontOutput = AVCaptureVideoDataOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
     private var audioConnected = false
-    private let ci = CIContext()
+    private let ci = Look.makeContext()
     private var rearFrame: CIImage?, frontFrame: CIImage?
     private var primary = CGRect(x: 0, y: 0, width: 1, height: 1)
     private var grade = Recipe()
@@ -78,7 +78,7 @@ final class DualPreviewView: UIView, AVCaptureVideoDataOutputSampleBufferDelegat
     func takePhoto() {
         bridge?.busy = true
         work.async {
-            guard let image = self.composite(size: self.outputSize()), let data = self.ci.jpegRepresentation(of: image, colorSpace: CGColorSpaceCreateDeviceRGB()) else { DispatchQueue.main.async { self.bridge?.busy = false; self.onError?("双摄画面尚未就绪") }; return }
+            guard let image = self.composite(size: self.outputSize()), let data = self.ci.jpegRepresentation(of: image, colorSpace: Look.sRGB) else { DispatchQueue.main.async { self.bridge?.busy = false; self.onError?("双摄画面尚未就绪") }; return }
             DispatchQueue.main.async { self.bridge?.busy = false; self.onPhoto?(data) }
         }
     }
