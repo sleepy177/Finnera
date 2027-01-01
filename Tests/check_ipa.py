@@ -12,7 +12,7 @@ with zipfile.ZipFile(path) as archive:
         return data
     info = plistlib.loads(read('Info.plist'))
     assert info['CFBundleIdentifier'] == 'com.sleepy177.finnera'
-    assert info['MinimumOSVersion'] == '15.0' and info['UIDeviceFamily'] == [1]
+    assert info['MinimumOSVersion'] == '17.0' and info['UIDeviceFamily'] == [1]
     assert info['CFBundleSupportedPlatforms'] == ['iPhoneOS']
     assert info['CFBundleIcons']['CFBundlePrimaryIcon']['CFBundleIconName'] == 'AppIcon'
     for key in ('Camera', 'Microphone', 'PhotoLibrary', 'PhotoLibraryAdd', 'LocationWhenInUse'):

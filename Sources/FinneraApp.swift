@@ -2665,7 +2665,7 @@ struct CameraScreen: View {
                         Button { camera.setZoom(min(camera.maxZoom, camera.zoom * 1.25), animated: true) } label: { Image(systemName: "plus.magnifyingglass").frame(width: 44, height: 44) }.accessibilityLabel("放大").disabled(camera.zoom >= camera.maxZoom || changing)
                         Button { withAnimation(motion) { showPro = false; showPalette.toggle(); showColorFineTune = false } } label: { Image(systemName: "camera.filters").frame(width: 44, height: 44) }
                             .accessibilityLabel("摄影风格").disabled(camera.liveEnabled || !camera.dataVideo || changing)
-                    }.buttonStyle(.bordered).buttonBorderShape(.capsule)
+                    }.buttonStyle(.bordered).buttonBorderShape(.circle)
                     Text(String(format: "%.1f×", Double(camera.zoom))).font(.caption.monospacedDigit()).accessibilityLabel("当前变焦倍率")
                     modePicker
                     captureDock(vertical: false)

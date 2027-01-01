@@ -420,10 +420,10 @@ struct JournalLibrary: View {
         }.modifier(SoftCameraEdges())
     }
     var body: some View {
-        NavigationView {
+        NavigationStack {
             entries.navigationTitle("影像手账").searchable(text: $query, prompt: "搜索笔记或 #标签")
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-        }.navigationViewStyle(.stack)
+        }
         .onAppear { refresh() }
         .sheet(isPresented: $picking, onDismiss: {
             if let photo = newPhoto {
@@ -544,7 +544,7 @@ struct JournalAppPhotoPicker: View {
     @State private var loading = false
     @State private var error = ""
     var body: some View {
-        NavigationView {
+        NavigationStack {
             ScrollView {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 4)], spacing: 4) {
                     if let recent {
@@ -583,7 +583,7 @@ struct JournalAppPhotoPicker: View {
                 }
             }
             .task { files = await Task.detached { JournalCaptureArchive.files() }.value }
-        }.navigationViewStyle(.stack).interactiveDismissDisabled(loading)
+        }.interactiveDismissDisabled(loading)
     }
     private func tile(_ image: UIImage, chosen: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -615,23 +615,6 @@ private struct JournalArchiveTile: View {
 }
 
 
-// Freeform board: independent objects in a shared world coordinate system.
-private struct FreeJournalItem: Codable, Identifiable, Equatable {
-    var id = UUID()
-    var photo: Data? = nil
-    var text = ""
-    var x: CGFloat = 0
-    var y: CGFloat = 0
-    var width: CGFloat = 220
-    var height: CGFloat = 180
-    var angle: Double = 0
-    var locked = false
-    var opacity: Double? = nil
-    var group: UUID? = nil
-    var crop: CGFloat? = nil
-    var cropX: CGFloat? = nil
-    var cropY: CGFloat? = nil
-}
 struct FreeJournalBoard: View {
     var recent: UIImage?
     @Environment(\.dismiss) private var dismiss
@@ -640,7 +623,7 @@ struct FreeJournalBoard: View {
     @State private var pan = CGSize.zero
     @State private var zoom: CGFloat = 1
     @GestureState private var panDelta = CGSize.zero
-    @GestureState private var zoomDelta: CGFloat = 1
+    @GestureState private var pinch: MagnifyGesture.Value?
     @State private var undo: [FreeJournalSnapshot] = []
     @State private var redo: [FreeJournalSnapshot] = []
     @State private var appPicker = false
@@ -654,11 +637,14 @@ struct FreeJournalBoard: View {
     @State private var draftSearch = ""
     @State private var boardName = "未命名手帐"
     @State private var renameBoard = false
-    @State private var covers: [URL: Data] = [:]
-    @State private var names: [URL: String] = [:]
+    @State private var editingID: UUID?
+    @State private var pendingName = ""
+    @State private var store = JournalBoardStore()
+    @State private var exporting = false
+    @State private var indexing = false
     @State private var pendingDelete: URL?
     @State private var confirmDelete = false
-    @State private var drafts: [URL] = []
+    @State private var drafts: [BoardSummary] = []
     @State private var drawingMode = false
     @State private var lastInk = Data()
     @State private var applyingHistory = false
@@ -681,16 +667,24 @@ struct FreeJournalBoard: View {
     @State private var guideX: CGFloat?
     @State private var guideY: CGFloat?
     @Environment(\.scenePhase) private var scenePhase
-    private var scale: CGFloat { min(8, max(0.1, zoom * zoomDelta)) }
+    private var scale: CGFloat { min(8, max(0.1, zoom * (pinch?.magnification ?? 1))) }
+    private func anchoredPan(_ value: MagnifyGesture.Value?, in size: CGSize) -> CGSize {
+        guard let value else { return pan }
+        let factor = min(8, max(0.1, zoom * value.magnification)) / zoom
+        let x = value.startLocation.x - size.width / 2
+        let y = value.startLocation.y - size.height / 2
+        return CGSize(width: x + (pan.width - x) * factor, height: y + (pan.height - y) * factor)
+    }
     private var folder: URL { JournalCaptureArchive.folder.deletingLastPathComponent().appendingPathComponent("FreeJournalBoards", isDirectory: true) }
     var body: some View {
         GeometryReader { geo in
+            let offset = anchoredPan(pinch, in: geo.size)
             ZStack {
-                Color(uiColor: .systemBackground)
+                Color.black
                 Canvas { context, size in
                     let spacing = max(12, 24 * scale)
-                    let ox = (size.width / 2 + pan.width + panDelta.width).truncatingRemainder(dividingBy: spacing)
-                    let oy = (size.height / 2 + pan.height + panDelta.height).truncatingRemainder(dividingBy: spacing)
+                    let ox = (size.width / 2 + offset.width + panDelta.width).truncatingRemainder(dividingBy: spacing)
+                    let oy = (size.height / 2 + offset.height + panDelta.height).truncatingRemainder(dividingBy: spacing)
                     for x in stride(from: ox, through: size.width, by: spacing) {
                         for y in stride(from: oy, through: size.height, by: spacing) {
                             context.fill(Path(ellipseIn: CGRect(x: x, y: y, width: 1.5, height: 1.5)), with: .color(.secondary.opacity(0.35)))
@@ -698,24 +692,24 @@ struct FreeJournalBoard: View {
                     }
                 }.allowsHitTesting(false)
                 Color.clear.contentShape(Rectangle())
-                    .onTapGesture { selected = nil }
+                    .onTapGesture { selected = nil; selection = [] }
                     .gesture(DragGesture().updating($panDelta) { value, state, _ in state = value.translation }.onEnded { value in
                         pan.width += value.translation.width; pan.height += value.translation.height
                     })
                 ForEach(items.filter { item in
-                    let x = geo.size.width / 2 + pan.width + panDelta.width + item.x * scale
-                    let y = geo.size.height / 2 + pan.height + panDelta.height + item.y * scale
+                    let x = geo.size.width / 2 + offset.width + panDelta.width + item.x * scale
+                    let y = geo.size.height / 2 + offset.height + panDelta.height + item.y * scale
                     let radius = hypot(item.width, item.height) * scale / 2 + 100
                     return selected == item.id || (x + radius >= 0 && x - radius <= geo.size.width && y + radius >= 0 && y - radius <= geo.size.height)
                 }) { item in
                     object(item)
-                        .position(x: geo.size.width / 2 + pan.width + panDelta.width + item.x * scale,
-                                  y: geo.size.height / 2 + pan.height + panDelta.height + item.y * scale)
+                        .position(x: geo.size.width / 2 + offset.width + panDelta.width + item.x * scale,
+                                  y: geo.size.height / 2 + offset.height + panDelta.height + item.y * scale)
                 }
                 if let x = guideX { Path { path in let px = geo.size.width / 2 + pan.width + x * scale; path.move(to: CGPoint(x: px, y: 0)); path.addLine(to: CGPoint(x: px, y: geo.size.height)) }.stroke(.blue, style: StrokeStyle(lineWidth: 1, dash: [4, 4])).allowsHitTesting(false) }
                 if let y = guideY { Path { path in let py = geo.size.height / 2 + pan.height + y * scale; path.move(to: CGPoint(x: 0, y: py)); path.addLine(to: CGPoint(x: geo.size.width, y: py)) }.stroke(.blue, style: StrokeStyle(lineWidth: 1, dash: [4, 4])).allowsHitTesting(false) }
                 FreeJournalInk(canvas: inkCanvas, data: $inkData, active: drawingMode,
-                               offset: CGSize(width: geo.size.width / 2 + pan.width + panDelta.width, height: geo.size.height / 2 + pan.height + panDelta.height),
+                               offset: CGSize(width: geo.size.width / 2 + offset.width + panDelta.width, height: geo.size.height / 2 + offset.height + panDelta.height),
                                scale: scale, color: UIColor(inkColor), width: inkWidth, erasing: erasing, penKind: penKind,
                                navigate: { delta, factor, anchor in
                                    let old = zoom; let next = min(8, max(0.1, old * factor)); let ratio = next / old
@@ -726,16 +720,28 @@ struct FreeJournalBoard: View {
                     .allowsHitTesting(drawingMode)
                 VStack {
                     HStack {
-                        Button { save(); dismiss() } label: { Image(systemName: "chevron.left") }.accessibilityLabel("返回").disabled(importing)
+                        Button { if save() { dismiss() } } label: {
+                            Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                        }.accessibilityLabel("返回")
                         Spacer()
-                        Button(boardName) { refreshDrafts(); history = true }.font(.headline).disabled(importing)
+                        Button { if save() { draftSearch = ""; history = true } } label: {
+                            Label(boardName, systemImage: "clock.arrow.circlepath").lineLimit(1).frame(minHeight: 44)
+                        }.font(.headline).accessibilityHint("打开历史手帐")
                         Spacer()
-                        Button { save() } label: { Image(systemName: "checkmark") }.accessibilityLabel("保存")
-                    }.padding().modifier(PaletteSurface())
+                        Menu {
+                            Button("保存草稿") { if save(force: true) { status = "草稿已保存" } }
+                            Button("导出整张手帐到相册") { exportBoard() }.disabled(items.isEmpty && inkData.isEmpty)
+                            Button("重命名") { pendingName = boardName; renameBoard = true }
+                        } label: { Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44) }
+                        .accessibilityLabel("保存与导出")
+                    }.padding(.horizontal, 8).modifier(PaletteSurface()).disabled(importing || exporting)
                     Spacer()
                     if let id = selected, let item = items.first(where: { $0.id == id }) {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack {
+                                if item.photo == nil {
+                                    Button("编辑文字") { editingID = id; draftText = item.text; textEditor = true }.disabled(item.locked)
+                                }
                                 Button("缩小") { transformGroup(id, factor: 1 / 1.15, degrees: 0) }.disabled(item.locked)
                                 Button("放大") { transformGroup(id, factor: 1.15, degrees: 0) }.disabled(item.locked)
                                 Button("旋转") { transformGroup(id, factor: 1, degrees: 15) }.disabled(item.locked)
@@ -747,88 +753,67 @@ struct FreeJournalBoard: View {
                                 Button("置顶") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { let value = items.remove(at: i); items.append(value) } }
                                 Button("置底") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { let value = items.remove(at: i); items.insert(value, at: 0) } }
                                 Button("复制") { checkpoint(); var copy = item; copy.id = UUID(); copy.group = nil; copy.x += 24; copy.y += 24; items.append(copy); selected = copy.id }
-                                Button("删除", role: .destructive) { checkpoint(); items.removeAll { $0.id == id }; selected = nil }.disabled(item.locked)
+                                Button("删除", role: .destructive) { checkpoint(); items.removeAll { $0.id == id }; selection.remove(id); selected = nil }.disabled(item.locked)
                             }.padding(12)
                         }.modifier(PaletteSurface())
                     }
-                    HStack {
-                        Button { stepHistory(back: true) } label: { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty)
-                        Button { stepHistory(back: false) } label: { Image(systemName: "arrow.uturn.forward") }.disabled(redo.isEmpty)
-                        Button { multiSelect.toggle(); selection = []; selected = nil } label: { Image(systemName: multiSelect ? "checkmark.circle.fill" : "checkmark.circle") }
-                        if multiSelect { Menu("组合") { Button("组合所选") { groupSelection() }.disabled(selection.count < 2); Button("解组") { ungroupSelection() }.disabled(selection.isEmpty) } }
-                        Spacer()
-                        Menu { Button("App 内照片") { appPicker = true }; Button("系统相册") { systemPicker = true } } label: { Image(systemName: "photo.on.rectangle") }
-                        Button { draftText = ""; textEditor = true } label: { Image(systemName: "textformat") }
-                        Button { drawingMode.toggle(); selected = nil } label: { Image(systemName: drawingMode ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle") }
-                        if drawingMode {
-                            ColorPicker("笔色", selection: $inkColor).labelsHidden()
-                            Menu {
-                                Button("钢笔") { penKind = 0; erasing = false }
-                                Button("铅笔") { penKind = 1; erasing = false }
-                                Button("荧光笔") { penKind = 2; erasing = false }
-                                ForEach([2, 4, 8, 12, 20], id: \.self) { value in Button("笔宽 \(value)") { inkWidth = CGFloat(value) } }
-                            } label: { Image(systemName: "slider.horizontal.3") }
-                            Button { erasing.toggle() } label: { Image(systemName: erasing ? "eraser.fill" : "eraser") }
-                        }
-                        Spacer()
-                        Button { zoom = 1; pan = .zero } label: { Text("\(Int(scale * 100))%").monospacedDigit() }
-                    }.padding().modifier(PaletteSurface())
+                    tools(in: geo.size)
+                    if exporting { ProgressView("正在导出手帐").font(.caption) }
                     if importing { ProgressView("正在导入照片").font(.caption) }
                     if !status.isEmpty { Text(status).font(.caption) }
                 }.padding(12)
             }
             .clipped()
-            .simultaneousGesture(MagnificationGesture().updating($zoomDelta) { value, state, _ in if !drawingMode { state = value } }.onEnded { value in if !drawingMode { zoom = min(8, max(0.1, zoom * value)) } })
+            .simultaneousGesture(MagnifyGesture().updating($pinch) { value, state, _ in
+                if !drawingMode { state = value }
+            }.onEnded { value in
+                guard !drawingMode else { return }
+                pan = anchoredPan(value, in: geo.size)
+                zoom = min(8, max(0.1, zoom * value.magnification))
+            })
         }
-        .sheet(isPresented: $cropEditor) {
-            VStack(spacing: 16) {
-                Text("裁剪").font(.headline)
-                if let item = items.first(where: { $0.id == selected }), let data = item.photo {
-                    FreeJournalPreview(id: item.id, data: data).scaleEffect(1 / cropValue).offset(x: cropX * 130 * (1 / cropValue - 1), y: cropY * 130 * (1 / cropValue - 1)).frame(width: 260, height: 260).clipped()
-                }
-                Slider(value: $cropValue, in: 0.5...1)
-                Slider(value: $cropX, in: -1...1) { Text("水平位置") }
-                Slider(value: $cropY, in: -1...1) { Text("垂直位置") }
-                Button("应用") { if let id = selected { mutate(id) { $0.crop = cropValue; $0.cropX = cropX; $0.cropY = cropY } }; cropEditor = false }
-            }.padding(24)
-        }
+        .preferredColorScheme(.dark)
+        .interactiveDismissDisabled()
+        .sheet(isPresented: $cropEditor) { cropSheet }
         .sheet(isPresented: $opacityEditor) {
             VStack(spacing: 24) {
                 Text("透明度").font(.headline)
                 Slider(value: $opacityValue, in: 0...1)
                 Text("\(Int(opacityValue * 100))%").monospacedDigit()
                 Button("应用") { if let id = selected { mutate(id) { $0.opacity = opacityValue } }; opacityEditor = false }
-            }.padding(24)
+            }.padding(24).presentationDetents([.height(260), .large])
         }
         .sheet(isPresented: $appPicker) { JournalAppPhotoPicker(recent: recent, limit: 100) { images in add(images); appPicker = false } }
         .sheet(isPresented: $systemPicker) { JournalPicker { images in add(images); systemPicker = false } }
-        .alert("文字", isPresented: $textEditor) {
-            TextField("输入文字", text: $draftText)
-            Button("添加") { if !draftText.isEmpty { checkpoint(); let item = FreeJournalItem(text: draftText, x: -pan.width / zoom, y: -pan.height / zoom); items.append(item); selected = item.id } }
-            Button("取消", role: .cancel) {}
-        }
-        .sheet(isPresented: $history) {
-            NavigationView {
-                List {
-                    Button("新建空白手帐") { save(); boardID = UUID(); boardName = "未命名手帐"; items = []; applyingHistory = !inkData.isEmpty; lastInk = Data(); inkData = Data(); inkCanvas.drawing = PKDrawing(); pan = .zero; zoom = 1; undo = []; redo = []; selected = nil; history = false }
-                    Button("重命名当前手帐") { history = false; renameBoard = true }
-                    ForEach(drafts.filter { draftSearch.isEmpty || (names[$0] ?? "未命名手帐").localizedCaseInsensitiveContains(draftSearch) }, id: \.self) { url in
-                        Button { restore(url) } label: {
-                            HStack {
-                                if let bytes = covers[url] { FreeJournalPreview(id: UUID(uuidString: url.deletingPathExtension().lastPathComponent) ?? UUID(), data: bytes).frame(width: 56, height: 56).clipped() }
-                                VStack(alignment: .leading) {
-                                Text(names[url] ?? "未命名手帐")
-                                Text(url.resourceValuesSafeModified, style: .date).font(.caption).foregroundStyle(.secondary)
+        .sheet(isPresented: $textEditor) {
+            NavigationStack {
+                TextEditor(text: $draftText).padding().navigationTitle("文字").navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) { Button("取消") { textEditor = false } }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") {
+                                if let id = editingID { mutate(id) { $0.text = draftText } }
+                                else {
+                                    checkpoint()
+                                    let item = FreeJournalItem(text: draftText, x: -pan.width / zoom, y: -pan.height / zoom)
+                                    items.append(item); selected = item.id
                                 }
-                            }
-                        }.swipeActions { Button("删除", role: .destructive) { pendingDelete = url; confirmDelete = true } }
+                                textEditor = false
+                            }.disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
                     }
-                }.searchable(text: $draftSearch).confirmationDialog("删除此手帐？", isPresented: $confirmDelete, titleVisibility: .visible) { Button("删除", role: .destructive) { if let url = pendingDelete { deleteDraft(url) }; pendingDelete = nil } }.navigationTitle("历史手帐").toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { history = false } } }
-            }
+            }.presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $history) { historySheet }
         .alert("重命名手帐", isPresented: $renameBoard) {
-            TextField("名称", text: $boardName)
-            Button("保存") { save() }
+            TextField("名称", text: $pendingName)
+            Button("保存") {
+                let name = pendingName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { return }
+                boardName = name
+                if save(force: true) { status = "草稿已保存" }
+            }
+            Button("取消", role: .cancel) {}
         }
         .onChange(of: items) { _ in scheduleSave() }
         .onChange(of: inkData) { value in
@@ -842,18 +827,14 @@ struct FreeJournalBoard: View {
     private func object(_ item: FreeJournalItem) -> some View {
         ZStack {
             if let data = item.photo {
-                let factor = 1 / max(0.5, item.crop ?? 1)
-                let dx = (item.cropX ?? 0) * item.width * scale * (factor - 1) / 2
-                let dy = (item.cropY ?? 0) * item.height * scale * (factor - 1) / 2
-                FreeJournalPreview(id: item.id, data: data, resolution: scale > 2 ? 3200 : scale < 0.6 ? 800 : 1600)
-                    .scaleEffect(factor).offset(x: dx, y: dy)
+                photoPreview(item, data: data, scale: scale)
             } else {
-                Text(item.text).font(.system(size: 22 * scale)).multilineTextAlignment(.center)
+                JournalText(item: item, scale: scale)
             }
         }.frame(width: item.width * scale, height: item.height * scale).clipped().opacity(item.opacity ?? 1)
             .contentShape(Rectangle())
             .overlay { if selected == item.id || selection.contains(item.id) { Rectangle().stroke(Color.blue, lineWidth: 2).allowsHitTesting(false) } }
-            .onTapGesture { if multiSelect { if selection.contains(item.id) { selection.remove(item.id) } else { selection.insert(item.id) }; selected = item.id } else { selected = item.id; selection = [] } }
+            .onTapGesture { if multiSelect { if selection.contains(item.id) { selection.remove(item.id); selected = nil } else { selection.insert(item.id); selected = item.id } } else { selected = item.id; selection = [] } }
             .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
                 move(item, translation: value.translation)
             }.onEnded { _ in
@@ -929,7 +910,12 @@ struct FreeJournalBoard: View {
     }
     private func finishObjectGesture() {
         guideX = nil; guideY = nil
-        if let before = dragStart, before != items { undo.append(FreeJournalSnapshot(items: before, ink: inkData)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll(); dragStart = nil; save() }
+        if let before = dragStart, before != items {
+            undo.append(FreeJournalSnapshot(items: before, ink: inkData))
+            if undo.count > 30 { undo.removeFirst() }
+            redo.removeAll()
+            scheduleSave()
+        }
         dragStart = nil
     }
     private func checkpoint() { undo.append(FreeJournalSnapshot(items: items, ink: inkData)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll() }
@@ -941,7 +927,7 @@ struct FreeJournalBoard: View {
         guard let snapshot else { return }
         applyingHistory = snapshot.ink != inkData
         items = snapshot.items; inkData = snapshot.ink; lastInk = snapshot.ink
-        selected = nil; selection = []; save()
+        selected = nil; selection = []; scheduleSave()
     }
     private func groupSelection() {
         guard selection.count > 1, !items.contains(where: { selection.contains($0.id) && $0.locked }) else { return }
@@ -988,70 +974,258 @@ struct FreeJournalBoard: View {
                 }
             }.value
             importing = false
-            guard boardID == target, !prepared.isEmpty else { return }
-            checkpoint(); items.append(contentsOf: prepared); selected = prepared.last?.id; save()
+            guard boardID == target else { return }
+            if prepared.count != images.count { status = "部分照片无法导入" }
+            guard !prepared.isEmpty else { return }
+            checkpoint(); items.append(contentsOf: prepared); selected = prepared.last?.id; scheduleSave()
         }
     }
+    private func tools(in size: CGSize) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 0) {
+                Button { stepHistory(back: true) } label: { toolIcon("arrow.uturn.backward", "撤销") }.disabled(undo.isEmpty)
+                Button { stepHistory(back: false) } label: { toolIcon("arrow.uturn.forward", "重做") }.disabled(redo.isEmpty)
+                if drawingMode {
+                    ColorPicker("笔色", selection: $inkColor).labelsHidden().frame(width: 44)
+                    Menu {
+                        Button("钢笔") { penKind = 0; erasing = false }
+                        Button("铅笔") { penKind = 1; erasing = false }
+                        Button("荧光笔") { penKind = 2; erasing = false }
+                        ForEach([2, 4, 8, 12, 20], id: \.self) { value in
+                            Button("笔宽 \(value)") { inkWidth = CGFloat(value); erasing = false }
+                        }
+                    } label: { toolIcon("slider.horizontal.3", "画笔") }
+                    Button { erasing.toggle() } label: { toolIcon(erasing ? "eraser.fill" : "eraser", "橡皮擦") }
+                } else {
+                    Menu {
+                        Button("App 内照片") { appPicker = true }
+                        Button("系统相册") { systemPicker = true }
+                    } label: { toolIcon("photo.on.rectangle", "导入照片") }.disabled(importing)
+                    Button { editingID = nil; draftText = ""; textEditor = true } label: { toolIcon("textformat", "添加文字") }
+                    Button { multiSelect.toggle(); selection = []; selected = nil } label: {
+                        toolIcon(multiSelect ? "checkmark.circle.fill" : "checkmark.circle", "多选")
+                    }
+                    if multiSelect {
+                        Menu("组合") {
+                            Button("组合所选") { groupSelection() }.disabled(selection.count < 2)
+                            Button("解组") { ungroupSelection() }.disabled(selection.isEmpty)
+                        }.frame(minWidth: 44, minHeight: 44)
+                    }
+                }
+                Button { drawingMode.toggle(); selected = nil; selection = []; multiSelect = false } label: {
+                    toolIcon(drawingMode ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle", drawingMode ? "结束绘画" : "绘画")
+                }
+                Menu {
+                    Button("显示全部") {
+                        guard let bounds = contentBounds, !bounds.isEmpty else { return }
+                        let available = CGSize(width: max(1, size.width - 48), height: max(1, size.height - 180))
+                        zoom = min(8, max(0.1, min(available.width / bounds.width, available.height / bounds.height)))
+                        pan = CGSize(width: -bounds.midX * zoom, height: -bounds.midY * zoom)
+                        selected = nil; selection = []
+                    }
+                    Button("回到原点") { zoom = 1; pan = .zero }
+                } label: { Text("\(Int(scale * 100))%").font(.caption.monospacedDigit()).frame(minWidth: 48, minHeight: 44) }
+            }.frame(minWidth: max(0, size.width - 40))
+        }.padding(.horizontal, 8).modifier(PaletteSurface())
+    }
+
+    private func toolIcon(_ symbol: String, _ label: String) -> some View {
+        Image(systemName: symbol).frame(width: 44, height: 44).contentShape(Rectangle()).accessibilityLabel(label)
+    }
+
+    private func photoPreview(_ item: FreeJournalItem, data: Data, scale: CGFloat) -> some View {
+        let size = CGSize(width: item.width * scale, height: item.height * scale)
+        let rect = item.photoRect(in: size)
+        let longest = max(rect.width, rect.height)
+        return FreeJournalPreview(id: item.id, data: data, resolution: longest > 800 ? 3200 : longest < 300 ? 800 : 1600)
+            .frame(width: rect.width, height: rect.height)
+            .offset(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2)
+            .frame(width: size.width, height: size.height).clipped()
+    }
+
+    private var cropSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    if let item = items.first(where: { $0.id == selected }), let data = item.photo {
+                        photoPreview(cropped(item), data: data, scale: 260 / max(item.width, item.height))
+                    }
+                    HStack { Text("缩放"); Slider(value: $cropValue, in: 0.5...1) }
+                    HStack { Text("水平位置"); Slider(value: $cropX, in: -1...1) }
+                    HStack { Text("垂直位置"); Slider(value: $cropY, in: -1...1) }
+                    Button("重置") { cropValue = 1; cropX = 0; cropY = 0 }
+                }.padding()
+            }.navigationTitle("裁剪").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { cropEditor = false } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("应用") {
+                            if let id = selected { mutate(id) { $0 = cropped($0) } }
+                            cropEditor = false
+                        }
+                    }
+                }
+        }
+    }
+
+    private func cropped(_ item: FreeJournalItem) -> FreeJournalItem {
+        var result = item
+        result.crop = cropValue; result.cropX = cropX; result.cropY = cropY
+        return result
+    }
+
+    private var contentBounds: CGRect? {
+        guard let drawing = try? JournalExport.drawing(record) else { return nil }
+        return record.bounds(inkBounds: drawing.bounds)
+    }
+
+    private func exportBoard() {
+        guard !exporting, !importing, save() else { return }
+        let snapshot = record
+        exporting = true
+        status = ""
+        Task { @MainActor in
+            defer { exporting = false }
+            do {
+                try await JournalExport.save(snapshot)
+                status = "手帐已导出到相册"
+            } catch { status = error.localizedDescription }
+        }
+    }
+
+    private var historySheet: some View {
+        NavigationStack {
+            List {
+                Button("新建空白手帐") {
+                    if save() { resetBoard() }
+                    history = false
+                }
+                if indexing { ProgressView("正在读取手帐") }
+                ForEach(drafts.filter { $0.matches(draftSearch) }) { draft in
+                    Button { restore(draft.id) } label: {
+                        HStack {
+                            if let image = draft.cover {
+                                Image(uiImage: image).resizable().scaledToFill().frame(width: 56, height: 56).clipped()
+                            } else {
+                                Image(systemName: "book.closed").frame(width: 56, height: 56)
+                            }
+                            VStack(alignment: .leading) {
+                                Text(draft.name).lineLimit(1)
+                                if !draft.text.isEmpty { Text(draft.text).font(.caption).lineLimit(1) }
+                                Text(draft.date, style: .date).font(.caption).foregroundStyle(.secondary)
+                            }
+                            if draft.id == destination { Spacer(); Image(systemName: "checkmark") }
+                        }
+                    }.swipeActions {
+                        Button("删除", role: .destructive) { pendingDelete = draft.id; confirmDelete = true }
+                    }
+                }
+            }.searchable(text: $draftSearch, prompt: "搜索名称、正文或 #标签")
+                .confirmationDialog("删除此手帐？", isPresented: $confirmDelete, titleVisibility: .visible) {
+                    Button("删除", role: .destructive) {
+                        if let url = pendingDelete { deleteDraft(url) }
+                        pendingDelete = nil
+                    }
+                }.navigationTitle("历史手帐")
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { history = false } } }
+                .task {
+                    indexing = true
+                    let root = folder
+                    let records = await Task.detached(priority: .userInitiated) { BoardSummary.list(root) }.value
+                    guard !Task.isCancelled else { return }
+                    drafts = records; indexing = false
+                }
+        }
+    }
+
+    private func resetBoard() {
+        boardID = UUID(); boardName = "未命名手帐"; items = []
+        applyingHistory = !inkData.isEmpty; lastInk = Data(); inkData = Data()
+        pan = .zero; zoom = 1
+        resetEditing()
+    }
+
+    private func resetEditing() {
+        dragStart = nil; guideX = nil; guideY = nil
+        undo = []; redo = []; selected = nil; selection = []
+        multiSelect = false; drawingMode = false; status = ""
+    }
+
     private func deleteDraft(_ url: URL) {
-        saveTask?.cancel(); saveTask = nil
         do {
-            try FileManager.default.removeItem(at: url)
-            if url.deletingPathExtension().lastPathComponent == boardID.uuidString { boardID = UUID(); boardName = "未命名手帐"; items = []; applyingHistory = !inkData.isEmpty; lastInk = Data(); inkData = Data(); inkCanvas.drawing = PKDrawing(); undo = []; redo = []; selected = nil }
-            refreshDrafts()
-        } catch { status = error.localizedDescription }
+            if url == destination { saveTask?.cancel(); saveTask = nil }
+            try store.delete(url)
+            if url == destination { resetBoard() }
+            drafts.removeAll { $0.id == url }
+        } catch { status = error.localizedDescription; history = false }
     }
-    private func refreshDrafts() {
-        drafts = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []).filter { $0.pathExtension == "json" }.sorted { (($0.resourceValuesSafeModified)) > (($1.resourceValuesSafeModified)) }
-        names = [:]; covers = [:]
-        for url in drafts {
-            guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
-            let record = try? JSONDecoder().decode(FreeJournalRecord.self, from: bytes)
-            names[url] = record?.name ?? "未命名手帐"
-            if let photo = record?.items.first(where: { $0.photo != nil })?.photo, let thumb = PrintFrame.thumbnail(photo, limit: 160) { covers[url] = UIImage(cgImage: thumb).jpegData(compressionQuality: 0.8) }
-        }
-    }
+
     private func restore(_ url: URL) {
+        defer { history = false }
+        guard url != destination, let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent), save() else { return }
         do {
-            let data = try Data(contentsOf: url)
-            let record: FreeJournalRecord
-            if let decoded = try? JSONDecoder().decode(FreeJournalRecord.self, from: data) { record = decoded }
-            else { record = FreeJournalRecord(items: try JSONDecoder().decode([FreeJournalItem].self, from: data), ink: Data(), pan: .zero, zoom: 1) }
-            let drawing = record.ink.isEmpty ? PKDrawing() : try PKDrawing(data: record.ink)
-            guard let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent) else { return }
-            save()
+            let record = try FreeJournalRecord.read(url)
+            if !record.ink.isEmpty { _ = try PKDrawing(data: record.ink) }
+            resetEditing()
+            store.didLoad(record, from: url)
             applyingHistory = record.ink != inkData; lastInk = record.ink
-            boardID = id; boardName = record.name ?? "未命名手帐"; items = record.items; inkData = record.ink; inkCanvas.drawing = drawing
-            pan = record.pan; zoom = min(8, max(0.1, record.zoom)); undo = []; redo = []; selected = nil; history = false
-        } catch { status = "恢复失败：" + error.localizedDescription; history = false }
+            boardID = id; boardName = record.name ?? "未命名手帐"; items = record.items; inkData = record.ink
+            pan = record.pan; zoom = min(8, max(0.1, record.zoom))
+        } catch { status = "恢复失败：" + error.localizedDescription }
+    }
+
+    private var destination: URL { folder.appendingPathComponent(boardID.uuidString).appendingPathExtension("json") }
+    private var record: FreeJournalRecord {
+        FreeJournalRecord(items: items, ink: inkData, pan: pan, zoom: zoom, name: boardName)
     }
     private func scheduleSave() {
         saveTask?.cancel()
+        let id = boardID
         saveTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 450_000_000)
-            guard !Task.isCancelled else { return }
-            save()
+            guard !Task.isCancelled, id == boardID, dragStart == nil else { return }
+            store.autosave(record, to: destination) { error in
+                if id == boardID { status = "自动保存失败：" + error.localizedDescription }
+            }
         }
     }
-    private func save() {
+    @discardableResult private func save(force: Bool = false) -> Bool {
+        if dragStart != nil { finishObjectGesture() }
         saveTask?.cancel(); saveTask = nil
-        guard dragStart == nil else { return }
-        let destination = folder.appendingPathComponent(boardID.uuidString).appendingPathExtension("json")
-        guard !items.isEmpty || !inkData.isEmpty || FileManager.default.fileExists(atPath: destination.path) else { return }
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let record = FreeJournalRecord(items: items, ink: inkData, pan: pan, zoom: zoom, name: boardName)
-            try JSONEncoder().encode(record).write(to: destination, options: .atomic)
-        } catch { status = error.localizedDescription }
+            try store.save(record, to: destination, force: force)
+            return true
+        } catch { status = "保存失败：" + error.localizedDescription; return false }
     }
 }
-private struct FreeJournalSnapshot { var items: [FreeJournalItem]; var ink: Data }
-private struct FreeJournalRecord: Codable {
-    var items: [FreeJournalItem]
-    var ink: Data
-    var pan: CGSize
-    var zoom: CGFloat
-    var name: String? = nil
+
+private struct BoardSummary: Identifiable {
+    let id: URL
+    let name: String
+    let text: String
+    let date: Date
+    let cover: UIImage?
+
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || name.localizedCaseInsensitiveContains(query) || text.localizedCaseInsensitiveContains(query)
+    }
+
+    static func list(_ folder: URL) -> [Self] {
+        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []
+        return urls.filter { $0.pathExtension == "json" }.map { url in
+            autoreleasepool {
+                let value = try? FreeJournalRecord.read(url)
+                let photo = value?.items.first(where: { $0.photo != nil })?.photo
+                let cover = photo.flatMap { PrintFrame.thumbnail($0, limit: 160) }.map { UIImage(cgImage: $0) }
+                let name = value?.name ?? (value == nil ? "无法读取的手帐" : "未命名手帐")
+                let text = value?.items.map(\.text).joined(separator: " ") ?? ""
+                return Self(id: url, name: name, text: text, date: url.resourceValuesSafeModified, cover: cover)
+            }
+        }.sorted { $0.date > $1.date }
+    }
 }
+
+private struct FreeJournalSnapshot { var items: [FreeJournalItem]; var ink: Data }
 private struct FreeJournalInk: UIViewRepresentable {
     let canvas: PKCanvasView
     @Binding var data: Data
@@ -1086,7 +1260,8 @@ private struct FreeJournalInk: UIViewRepresentable {
             c.offset = offset; c.scale = scale; c.world = data
             let world = (try? PKDrawing(data: data)) ?? PKDrawing()
             c.updating = true
-            view.drawing = world.transformed(using: CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: offset.width, ty: offset.height))
+            c.displayed = world.transformed(using: CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: offset.width, ty: offset.height))
+            view.drawing = c.displayed
             c.updating = false
         }
     }
@@ -1096,6 +1271,7 @@ private struct FreeJournalInk: UIViewRepresentable {
         var scale: CGFloat = 1
         var world = Data()
         var updating = false
+        var displayed = PKDrawing()
         init(_ parent: FreeJournalInk) { self.parent = parent }
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { (gestureRecognizer is UIPanGestureRecognizer && otherGestureRecognizer is UIPinchGestureRecognizer) || (gestureRecognizer is UIPinchGestureRecognizer && otherGestureRecognizer is UIPanGestureRecognizer) }
         @objc func panCanvas(_ gesture: UIPanGestureRecognizer) {
@@ -1107,9 +1283,10 @@ private struct FreeJournalInk: UIViewRepresentable {
             parent.navigate(.zero, gesture.scale, gesture.location(in: view)); gesture.scale = 1
         }
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-            guard !updating, scale > 0 else { return }
+            guard !updating, scale > 0, canvasView.drawing != displayed else { return }
+            displayed = canvasView.drawing
             let transform = CGAffineTransform(a: scale, b: 0, c: 0, d: scale, tx: offset.width, ty: offset.height)
-            let bytes = canvasView.drawing.transformed(using: transform.inverted()).dataRepresentation()
+            let bytes = displayed.strokes.isEmpty ? Data() : displayed.transformed(using: transform.inverted()).dataRepresentation()
             world = bytes
             parent.data = bytes
         }

@@ -1,6 +1,6 @@
 # Finnera
 
-Native iPhone camera for iOS 15 and later. The Device IPA workflow generates the project with XcodeGen, selects the newest installed device SDK, builds Release for generic iOS and uploads a single unsigned Finnera.ipa inside Finnera-IPA. Extract it before signing with Sideloadly.
+Native iPhone camera for iOS 17 and later. The Device IPA workflow generates the project with XcodeGen, selects the newest installed device SDK, builds Release for generic iOS and uploads a single unsigned Finnera.ipa inside Finnera-IPA. Extract it before signing with Sideloadly.
 
 ## Capture and feedback
 
