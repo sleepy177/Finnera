@@ -638,8 +638,8 @@ struct FreeJournalBoard: View {
     @State private var zoom: CGFloat = 1
     @GestureState private var panDelta = CGSize.zero
     @GestureState private var zoomDelta: CGFloat = 1
-    @State private var undo: [[FreeJournalItem]] = []
-    @State private var redo: [[FreeJournalItem]] = []
+    @State private var undo: [FreeJournalSnapshot] = []
+    @State private var redo: [FreeJournalSnapshot] = []
     @State private var appPicker = false
     @State private var systemPicker = false
     @State private var textEditor = false
@@ -657,6 +657,10 @@ struct FreeJournalBoard: View {
     @State private var confirmDelete = false
     @State private var drafts: [URL] = []
     @State private var drawingMode = false
+    @State private var lastInk = Data()
+    @State private var applyingHistory = false
+    @State private var multiSelect = false
+    @State private var selection: Set<UUID> = []
     @State private var inkCanvas = PKCanvasView()
     @State private var inkData = Data()
     @State private var inkColor = Color.primary
@@ -730,8 +734,10 @@ struct FreeJournalBoard: View {
                         }.modifier(PaletteSurface())
                     }
                     HStack {
-                        Button { if drawingMode { inkCanvas.undoManager?.undo() } else if let previous = undo.popLast() { redo.append(items); items = previous; selected = nil } } label: { Image(systemName: "arrow.uturn.backward") }.disabled(!drawingMode && undo.isEmpty)
-                        Button { if drawingMode { inkCanvas.undoManager?.redo() } else if let next = redo.popLast() { undo.append(items); items = next; selected = nil } } label: { Image(systemName: "arrow.uturn.forward") }.disabled(!drawingMode && redo.isEmpty)
+                        Button { stepHistory(back: true) } label: { Image(systemName: "arrow.uturn.backward") }.disabled(undo.isEmpty)
+                        Button { stepHistory(back: false) } label: { Image(systemName: "arrow.uturn.forward") }.disabled(redo.isEmpty)
+                        Button { multiSelect.toggle(); selection = []; selected = nil } label: { Image(systemName: multiSelect ? "checkmark.circle.fill" : "checkmark.circle") }
+                        if multiSelect { Menu("组合") { Button("组合所选") { groupSelection() }.disabled(selection.count < 2); Button("解组") { ungroupSelection() }.disabled(selection.isEmpty) } }
                         Spacer()
                         Menu { Button("App 内照片") { appPicker = true }; Button("系统相册") { systemPicker = true } } label: { Image(systemName: "photo.on.rectangle") }
                         Button { draftText = ""; textEditor = true } label: { Image(systemName: "textformat") }
@@ -765,7 +771,7 @@ struct FreeJournalBoard: View {
         .sheet(isPresented: $history) {
             NavigationStack {
                 List {
-                    Button("新建空白手帐") { save(); boardID = UUID(); boardName = "未命名手帐"; items = []; inkData = Data(); inkCanvas.drawing = PKDrawing(); pan = .zero; zoom = 1; undo = []; redo = []; selected = nil; history = false }
+                    Button("新建空白手帐") { save(); boardID = UUID(); boardName = "未命名手帐"; items = []; applyingHistory = !inkData.isEmpty; lastInk = Data(); inkData = Data(); inkCanvas.drawing = PKDrawing(); pan = .zero; zoom = 1; undo = []; redo = []; selected = nil; history = false }
                     Button("重命名当前手帐") { history = false; renameBoard = true }
                     ForEach(drafts.filter { draftSearch.isEmpty || (names[$0] ?? "未命名手帐").localizedCaseInsensitiveContains(draftSearch) }, id: \.self) { url in
                         Button { restore(url) } label: {
@@ -773,7 +779,7 @@ struct FreeJournalBoard: View {
                                 if let bytes = covers[url] { FreeJournalPreview(id: UUID(uuidString: url.deletingPathExtension().lastPathComponent) ?? UUID(), data: bytes).frame(width: 56, height: 56).clipped() }
                                 VStack(alignment: .leading) {
                                 Text(names[url] ?? "未命名手帐")
-                                Text(url.resourceValuesSafeDate, style: .date).font(.caption).foregroundStyle(.secondary)
+                                Text(url.resourceValuesSafeModified, style: .date).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                         }.swipeActions { Button("删除", role: .destructive) { pendingDelete = url; confirmDelete = true } }
@@ -786,7 +792,10 @@ struct FreeJournalBoard: View {
             Button("保存") { save() }
         }
         .onChange(of: items) { _ in save() }
-        .onChange(of: inkData) { _ in save() }
+        .onChange(of: inkData) { value in
+            if !applyingHistory && value != lastInk { undo.append(FreeJournalSnapshot(items: items, ink: lastInk)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll() }
+            applyingHistory = false; lastInk = value; save()
+        }
         .onChange(of: zoom) { _ in save() }
         .onChange(of: pan) { _ in save() }
         .onChange(of: scenePhase) { if $0 != .active { save() } }
@@ -800,8 +809,8 @@ struct FreeJournalBoard: View {
             }
         }.frame(width: item.width * scale, height: item.height * scale).clipped().opacity(item.opacity ?? 1)
             .contentShape(Rectangle())
-            .overlay { if selected == item.id { Rectangle().stroke(Color.blue, lineWidth: 2).allowsHitTesting(false) } }
-            .onTapGesture { selected = item.id }
+            .overlay { if selected == item.id || selection.contains(item.id) { Rectangle().stroke(Color.blue, lineWidth: 2).allowsHitTesting(false) } }
+            .onTapGesture { if multiSelect { if selection.contains(item.id) { selection.remove(item.id) } else { selection.insert(item.id) }; selected = item.id } else { selected = item.id; selection = [] } }
             .gesture(DragGesture(coordinateSpace: .global).onChanged { value in
                 guard !item.locked, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
                 if dragStart == nil { dragStart = items; selected = item.id }
@@ -818,6 +827,12 @@ struct FreeJournalBoard: View {
                 guideY = sy.flatMap { abs($0 - y) * scale < 8 ? $0 : nil }
                 items[index].x = guideX ?? (abs(x - gx) * scale < 6 ? gx : x)
                 items[index].y = guideY ?? (abs(y - gy) * scale < 6 ? gy : y)
+                if let group = initial.group, let originals = dragStart {
+                    let dx = items[index].x - initial.x, dy = items[index].y - initial.y
+                    for j in items.indices where items[j].id != item.id && items[j].group == group && !items[j].locked {
+                        if let old = originals.first(where: { $0.id == items[j].id }) { items[j].x = old.x + dx; items[j].y = old.y + dy }
+                    }
+                }
             }.onEnded { _ in
                 finishObjectGesture()
             })
@@ -861,9 +876,30 @@ struct FreeJournalBoard: View {
     }
     private func finishObjectGesture() {
         guideX = nil; guideY = nil
-        if let before = dragStart { undo.append(before); if undo.count > 30 { undo.removeFirst() }; redo.removeAll(); dragStart = nil; save() }
+        if let before = dragStart { undo.append(FreeJournalSnapshot(items: before, ink: inkData)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll(); dragStart = nil; save() }
     }
-    private func checkpoint() { undo.append(items); if undo.count > 30 { undo.removeFirst() }; redo.removeAll() }
+    private func checkpoint() { undo.append(FreeJournalSnapshot(items: items, ink: inkData)); if undo.count > 30 { undo.removeFirst() }; redo.removeAll() }
+    private func stepHistory(back: Bool) {
+        let snapshot: FreeJournalSnapshot?
+        let current = FreeJournalSnapshot(items: items, ink: inkData)
+        if back { snapshot = undo.popLast(); if snapshot != nil { redo.append(current) } }
+        else { snapshot = redo.popLast(); if snapshot != nil { undo.append(current) } }
+        guard let snapshot else { return }
+        applyingHistory = snapshot.ink != inkData
+        items = snapshot.items; inkData = snapshot.ink; lastInk = snapshot.ink
+        selected = nil; selection = []; save()
+    }
+    private func groupSelection() {
+        guard selection.count > 1, !items.contains(where: { selection.contains($0.id) && $0.locked }) else { return }
+        checkpoint(); let group = UUID()
+        for i in items.indices where selection.contains(items[i].id) { items[i].group = group }
+    }
+    private func ungroupSelection() {
+        let groups = Set(items.filter { selection.contains($0.id) }.compactMap { $0.group })
+        guard !groups.isEmpty else { return }
+        checkpoint()
+        for i in items.indices { if let group = items[i].group, groups.contains(group) { items[i].group = nil } }
+    }
     private func mutate(_ id: UUID, _ change: (inout FreeJournalItem) -> Void) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }
         checkpoint(); change(&items[i])
@@ -885,7 +921,7 @@ struct FreeJournalBoard: View {
         } catch { status = error.localizedDescription }
     }
     private func refreshDrafts() {
-        drafts = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? []).filter { $0.pathExtension == "json" }.sorted { $0.resourceValuesSafeDate > $1.resourceValuesSafeDate }
+        drafts = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles])) ?? []).filter { $0.pathExtension == "json" }.sorted { (($0.resourceValuesSafeModified)) > (($1.resourceValuesSafeModified)) }
         names = [:]; covers = [:]
         for url in drafts {
             guard let bytes = try? Data(contentsOf: url, options: .mappedIfSafe) else { continue }
@@ -903,6 +939,7 @@ struct FreeJournalBoard: View {
             let drawing = record.ink.isEmpty ? PKDrawing() : try PKDrawing(data: record.ink)
             guard let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent) else { return }
             save()
+            applyingHistory = record.ink != inkData; lastInk = record.ink
             boardID = id; boardName = record.name ?? "未命名手帐"; items = record.items; inkData = record.ink; inkCanvas.drawing = drawing
             pan = record.pan; zoom = min(8, max(0.1, record.zoom)); undo = []; redo = []; selected = nil; history = false
         } catch { status = "恢复失败：" + error.localizedDescription; history = false }
@@ -918,6 +955,7 @@ struct FreeJournalBoard: View {
         } catch { status = error.localizedDescription }
     }
 }
+private struct FreeJournalSnapshot { var items: [FreeJournalItem]; var ink: Data }
 private struct FreeJournalRecord: Codable {
     var items: [FreeJournalItem]
     var ink: Data
@@ -998,3 +1036,5 @@ private struct FreeJournalPreview: View {
         }
     }
 }
+
+private extension URL { var resourceValuesSafeModified: Date { (try? resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast } }
