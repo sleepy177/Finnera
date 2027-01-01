@@ -415,6 +415,22 @@ struct CameraScreen: View {
     @State private var confirmDiscard = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var motion: Animation { reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.86) }
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var sideControls: Bool { verticalSizeClass == .compact }
+    private func captureDock(vertical: Bool) -> some View {
+        AnyCameraStack(vertical: vertical) {
+            if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
+                        Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
+                    } else { Color.clear.frame(width: 44, height: 44) }
+                    Spacer(minLength: 8)
+                    Button { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: bodyStyle == .modern ? nil : bodyStyle.ratio) } label: {
+                        Circle().fill(bodyStyle.accent).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
+                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy || dual || dualChanging).accessibilityLabel("拍照")
+                    Spacer(minLength: 8)
+                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching || dual || dualChanging).accessibilityLabel("切换摄像头")
+                
+        }.padding(12).modifier(PaletteSurface())
+    }
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -454,7 +470,7 @@ struct CameraScreen: View {
                 }.allowsHitTesting(false).transition(.opacity)
             }
             VStack {
-                HStack {
+                ScrollView(.horizontal, showsIndicators: false) { HStack {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
                     Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘").disabled(dual || dualChanging)
@@ -474,7 +490,7 @@ struct CameraScreen: View {
                         Button { camera.save() } label: { Image(systemName: "square.and.arrow.down") }
                             .modifier(CameraButton()).accessibilityLabel("保存到相册").disabled(camera.busy)
                     }
-                }.padding(16)
+                }.padding(8) }
                 Spacer()
                 if !camera.message.isEmpty { Text(camera.message).padding(10).background(.regularMaterial, in: Capsule()) }
                 if showDial {
@@ -492,7 +508,7 @@ struct CameraScreen: View {
                             Text(String(format: "%.1f×", Double(camera.zoom))).font(.title2.monospacedDigit())
                             Text("左右滑动变焦").font(.caption)
                         }
-                    }.frame(width: 280, height: 100)
+                    }.frame(maxWidth: 280).frame(height: sideControls ? 64 : 100)
                     .transition(.asymmetric(insertion: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity), removal: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity)))
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 0).onChanged { v in
@@ -546,7 +562,7 @@ struct CameraScreen: View {
                     }
                 
                         }.padding(12)
-                    }.frame(maxWidth: 320, maxHeight: 220).modifier(SoftCameraEdges()).modifier(PaletteSurface())
+                    }.frame(maxWidth: 320, maxHeight: sideControls ? 120 : 220).modifier(SoftCameraEdges()).modifier(PaletteSurface())
                     .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 if showPalette {
@@ -576,7 +592,7 @@ struct CameraScreen: View {
                                 chroma = min(1, max(-1, Double((v.location.x - 10) / max(1, w - 20)) * 2 - 1))
                                 tone = min(1, max(-1, 1 - Double((v.location.y - 10) / max(1, h - 20)) * 2))
                             })
-                        }.frame(height: 110)
+                        }.frame(height: sideControls ? 76 : 110)
                         Slider(value: $strength, in: 0...1).accessibilityLabel("风格强度")
                     }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
                     .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
@@ -588,18 +604,9 @@ struct CameraScreen: View {
                         }.modifier(CameraButton())
                     }
                 }.padding(4) }
-                HStack {
-                    if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
-                        Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showPhoto = true }.accessibilityLabel("查看照片")
-                    } else { Color.clear.frame(width: 44, height: 44) }
-                    Spacer()
-                    Button { camera.capture(look, strength: strength, tone: tone, chroma: chroma, ratio: bodyStyle == .modern ? nil : bodyStyle.ratio) } label: {
-                        Circle().fill(bodyStyle.accent).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
-                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy || dual || dualChanging).accessibilityLabel("拍照")
-                    Spacer()
-                    Button { camera.flip() } label: { Image(systemName: "arrow.triangle.2.circlepath.camera").frame(width: 44, height: 44) }.buttonStyle(.plain).disabled(camera.busy || camera.switching || dual || dualChanging).accessibilityLabel("切换摄像头")
-                }.padding(12).modifier(FloatingSurface())
-            }.padding(.horizontal, 12).padding(.bottom, 12)
+                if !sideControls { captureDock(vertical: false) }
+            }.padding(.horizontal, 12).padding(.bottom, 12).padding(.trailing, sideControls ? 100 : 0)
+            if sideControls { HStack { Spacer(); captureDock(vertical: true).frame(width: 88).padding(8) }.transition(.opacity) }
         }.sheet(isPresented: $showPhoto) {
             VStack {
                 HStack {
@@ -696,5 +703,15 @@ struct ShutterMotion: ButtonStyle {
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.91 : 1)
             .opacity(configuration.isPressed ? 0.78 : 1)
             .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}
+
+struct AnyCameraStack<Content: View>: View {
+    let vertical: Bool
+    let content: Content
+    init(vertical: Bool, @ViewBuilder content: () -> Content) { self.vertical = vertical; self.content = content() }
+    var body: some View {
+        if vertical { VStack(spacing: 8) { content } }
+        else { HStack(spacing: 8) { content } }
     }
 }
