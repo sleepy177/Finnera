@@ -1516,24 +1516,7 @@ struct CameraScreen: View {
                 }.ignoresSafeArea().allowsHitTesting(false)
             }
             if dual { DualPreview(bridge: dualCapture, onPhoto: camera.acceptDualPhoto, onMovie: camera.acceptDualMovie, onError: { camera.message = $0 }, onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if scenePhase == .active && dualChanging && !dual { camera.start() }; dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
-            if let framingRatio = effectiveRatio, !dual {
-                GeometryReader { geo in
-                    let ratio = geo.size.width > geo.size.height ? 1 / framingRatio : framingRatio
-                    let width = max(1, min(geo.size.width, geo.size.height * ratio))
-                    let height = width / ratio
-                    ZStack {
-                        Rectangle().fill(.black.opacity(0.72)).overlay(
-                            Rectangle().frame(width: width, height: height).blendMode(.destinationOut)
-                        ).compositingGroup()
-                        Rectangle().strokeBorder(bodyStyle.accent.opacity(0.65), lineWidth: 1).frame(width: width, height: height)
-                        VStack {
-                            Text(bodyStyle.rawValue + "  /  " + bodyStyle.title).font(.caption.monospaced())
-                            Spacer()
-                            Text(bodyStyle == .analog ? "135  •  FILM" : bodyStyle == .digital ? "CCD  •  AUTO" : "SOFT  •  PORTRAIT").font(.caption2.monospaced())
-                        }.padding(12).frame(width: width, height: height)
-                    }.foregroundColor(bodyStyle.accent)
-                }.allowsHitTesting(false).transition(.opacity)
-            }
+            if let framingRatio = effectiveRatio, !dual { FinneraFramingOverlay(ratio: framingRatio, style: bodyStyle) }
             if let start = recordingStarted, camera.recording || dualCapture.recording {
                 VStack { TimelineView(.periodic(from: start, by: 1)) { context in
                     let seconds = max(0, Int(context.date.timeIntervalSince(start)))
@@ -2076,5 +2059,37 @@ private struct FinneraProPanel: View {
                         }.padding(12)
                     }.frame(maxWidth: 320, maxHeight: compact ? 120 : 220).modifier(SoftCameraEdges()).modifier(PaletteSurface())
                     
+    }
+}
+
+private struct FinneraFramingOverlay: View {
+    let ratio: CGFloat
+    let style: CameraBody
+    private var caption: String { style.rawValue + "  /  " + style.title }
+    private var footer: String {
+        switch style {
+        case .analog: return "135  •  FILM"
+        case .digital: return "CCD  •  AUTO"
+        default: return "SOFT  •  PORTRAIT"
+        }
+    }
+    var body: some View {
+        GeometryReader { geo in
+            let aspect: CGFloat = geo.size.width > geo.size.height ? 1 / ratio : ratio
+            let width: CGFloat = max(1, min(geo.size.width, geo.size.height * aspect))
+            let height: CGFloat = width / aspect
+            ZStack {
+                Rectangle().fill(Color.black.opacity(0.72))
+                    .overlay(Rectangle().frame(width: width, height: height).blendMode(.destinationOut))
+                    .compositingGroup()
+                Rectangle().strokeBorder(style.accent.opacity(0.65), lineWidth: 1)
+                    .frame(width: width, height: height)
+                VStack {
+                    Text(caption).font(Font.caption.monospaced())
+                    Spacer()
+                    Text(footer).font(Font.caption2.monospaced())
+                }.padding(12).frame(width: width, height: height)
+            }.foregroundColor(style.accent)
+        }.allowsHitTesting(false).transition(.opacity)
     }
 }
