@@ -21,6 +21,9 @@ struct JournalEditor: View {
     let photo: UIImage
     let captureDate: Date
     let captureLocation: CLLocation?
+    var startsBlank = false
+    var appPhoto: UIImage? = nil
+    @State private var blankPrimary = false
     var resumeDraft = false
     var existingURL: URL? = nil
     @State private var newID = UUID()
@@ -72,7 +75,7 @@ struct JournalEditor: View {
                 Button("保存") { export() }.disabled(saving || board.width <= 0)
             }.padding(.horizontal)
             GeometryReader { proxy in
-                let ratio = canvasRatio ?? max(0.01, photo.size.width / max(1,photo.size.height))
+                let ratio = canvasRatio ?? (blankPrimary ? 0.75 : max(0.01, photo.size.width / max(1,photo.size.height)))
                 let w = min(proxy.size.width, proxy.size.height * ratio)
                 let h = w / ratio
                 ZStack {
@@ -92,7 +95,7 @@ struct JournalEditor: View {
                     }
                 }.frame(width:w,height:h).clipped().coordinateSpace(name:"journal")
                  .frame(maxWidth:.infinity,maxHeight:.infinity)
-                 .onAppear { board = CGSize(width:w,height:h); updateInk(); if resumeDraft && !restoredDraft { restoredDraft = true; loadDraft() } }
+                 .onAppear { board = CGSize(width:w,height:h); if !restoredDraft && startsBlank { blankPrimary = true; paper = true; ink = .black; restoredDraft = true }; updateInk(); if resumeDraft && !restoredDraft { restoredDraft = true; loadDraft() } }
                  .onChange(of: w) { _ in board = CGSize(width:w,height:h) }
                  .onChange(of: h) { _ in board = CGSize(width:w,height:h) }
             }
@@ -112,14 +115,17 @@ struct JournalEditor: View {
                     }
                     Menu("装饰") { ForEach(["","♡","✦","✿","— 记忆 —",DateFormatter.localizedString(from:Date(),dateStyle:.medium,timeStyle:.none)],id:\.self) { item in Button(item.isEmpty ? "无" : item) { sticker = item } } }
                     Menu("相纸") { ForEach(0..<3) { i in Button(["无","白边","黑边"][i]) { frameStyle = i } } }
-                    Button("加照片") { replaceExtras = false; picking = true }.disabled(extras.count >= 3)
+                    Menu("导入照片") {
+                        Button("系统相册") { replaceExtras = false; picking = true }
+                        Button("App 内最近照片") { if let appPhoto { extras.append(appPhoto) } }.disabled(appPhoto == nil)
+                    }.disabled(extras.count >= 3)
                     if !extras.isEmpty {
                         Button("替换附图") { replaceExtras = true; picking = true }
                         Button("移除附图", role: .destructive) {
-                            let index = selectedPhoto == 0 ? extras.count - 1 : selectedPhoto - 1
+                            let index = blankPrimary ? min(selectedPhoto, extras.count - 1) : selectedPhoto == 0 ? extras.count - 1 : selectedPhoto - 1
                             extras.remove(at: index)
                             if extraBytes.indices.contains(index) { extraBytes.remove(at: index) }
-                            transforms = transforms.filter { $0.key == 0 }
+                            transforms = blankPrimary ? [:] : transforms.filter { $0.key == 0 }
                             selectedPhoto = 0
                         }
                     }
@@ -128,7 +134,7 @@ struct JournalEditor: View {
                     Button("读草稿") { loadDraft() }.disabled(!FileManager.default.fileExists(atPath: draftURL.path))
                 }.padding(.horizontal)
             }
-            if editingPhoto { JournalTransformControls(value: currentTransform, locked: $locked, selected: $selectedPhoto, count: extras.count + 1) }
+            if editingPhoto && (!blankPrimary || !extras.isEmpty) { JournalTransformControls(value: currentTransform, locked: $locked, selected: $selectedPhoto, count: extras.count + (blankPrimary ? 0 : 1)) }
             if editingText {
                 HStack { Text("旋转"); Slider(value:$angle,in:-180...180); Text("大小"); Slider(value:$noteScale,in:0.5...2) }.padding(.horizontal)
             }
@@ -163,7 +169,8 @@ struct JournalEditor: View {
     }
     private func updateInk() { canvas.tool = PKInkingTool([PKInkingTool.InkType.pen,.pencil,.marker][pen], color: UIColor(ink), width: width) }
     private func cells(_ size: CGSize) -> [CGRect] {
-        let count = extras.count+1
+        let count = extras.count + (blankPrimary ? 0 : 1)
+        if count == 0 { return [] }
         if count == 1 { return [CGRect(origin:.zero,size:size)] }
         return (0..<count).map { i in
             if layout == 0 { return CGRect(x:0,y:CGFloat(i)*size.height/CGFloat(count),width:size.width,height:size.height/CGFloat(count)) }
@@ -173,8 +180,9 @@ struct JournalEditor: View {
     }
     private func journalBackground(size:CGSize) -> some View {
         ZStack(alignment:.topLeading) {
+            (paper ? Color.white : Color.black)
             ForEach(Array(cells(size).enumerated()),id:\.offset) { pair in
-                JournalPhotoTile(image: ([photo]+extras)[pair.offset], rect: pair.element,
+                JournalPhotoTile(image: (blankPrimary ? extras : [photo]+extras)[pair.offset], rect: pair.element,
                     value: Binding(get: { transforms[pair.offset] ?? .init() }, set: { transforms[pair.offset] = $0 }),
                     active: editingPhoto && selectedPhoto == pair.offset, locked: locked)
                     .onTapGesture { if editingPhoto { selectedPhoto = pair.offset } }
@@ -195,7 +203,7 @@ struct JournalEditor: View {
                 }
                 extraBytes.append(data)
             }
-            let data: [String:Any] = ["transforms": try JSONEncoder().encode(transforms), "ratio": Double(canvasRatio ?? 0), "drawing":canvas.drawing.dataRepresentation(),"note":note,"sticker":sticker,"x":Double(position.x),"y":Double(position.y),"angle":angle,"scale":noteScale,"font":fontIndex,"frame":frameStyle,"layout":layout,"paper":paper,"w":Double(board.width),"h":Double(board.height),"photo":primary,"extras":extraBytes,"date":captureDate,"location":captureLocation.map{[$0.coordinate.latitude,$0.coordinate.longitude]} ?? []]
+            let data: [String:Any] = ["transforms": try JSONEncoder().encode(transforms), "ratio": Double(canvasRatio ?? 0), "drawing":canvas.drawing.dataRepresentation(),"note":note,"sticker":sticker,"x":Double(position.x),"y":Double(position.y),"angle":angle,"scale":noteScale,"font":fontIndex,"frame":frameStyle,"layout":layout,"paper":paper,"w":Double(board.width),"h":Double(board.height),"photo":primary,"blankPrimary":blankPrimary,"extras":extraBytes,"date":captureDate,"location":captureLocation.map{[$0.coordinate.latitude,$0.coordinate.longitude]} ?? []]
             try FileManager.default.createDirectory(at:draftURL.deletingLastPathComponent(),withIntermediateDirectories:true)
             try PropertyListSerialization.data(fromPropertyList:data,format:.binary,options:0).write(to:draftURL,options:.atomic)
             status = "草稿已保存"
@@ -217,6 +225,7 @@ struct JournalEditor: View {
             fontIndex = min(3,max(0,d["font"] as? Int ?? 0)); frameStyle = d["frame"] as? Int ?? 0
             layout = d["layout"] as? Int ?? 0; paper = d["paper"] as? Bool ?? false
             originalBytes = original
+            blankPrimary = d["blankPrimary"] as? Bool ?? false
             extraBytes = Array((d["extras"] as? [Data] ?? []).prefix(3))
             extras = extraBytes.compactMap { UIImage(data: $0) }
             guard extras.count == extraBytes.count else { invalidDraft = true; status = "附图损坏，已保护原稿"; return }
@@ -232,7 +241,7 @@ struct JournalEditor: View {
     private func export() {
         guard board.width > 0, board.height > 0, !saving else { return }
         saving = true
-        let pixelWidth = photo.size.width * photo.scale
+        let pixelWidth = blankPrimary ? max(2048, extras.map { $0.size.width * $0.scale }.max() ?? 0) : photo.size.width * photo.scale
         let pixelHeight = pixelWidth / (board.width / board.height)
         let limit = min(1, 8192 / max(pixelWidth, pixelHeight))
         let size = CGSize(width: pixelWidth * limit, height: pixelHeight * limit)
@@ -241,7 +250,9 @@ struct JournalEditor: View {
         format.scale = 1
         let drawing = canvas.drawing.image(from: CGRect(origin:.zero,size:board),scale:scale)
         let result = UIGraphicsImageRenderer(size:size,format:format).image { ctx in
-            for (index, pair) in zip([photo]+extras,cells(size)).enumerated() {
+            (paper ? UIColor.white : UIColor.black).setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            for (index, pair) in zip(blankPrimary ? extras : [photo]+extras,cells(size)).enumerated() {
                 let (image, rect) = pair
                 let transform = (transforms[index] ?? .init()).normalized
                 ctx.cgContext.saveGState(); ctx.cgContext.clip(to:rect)
