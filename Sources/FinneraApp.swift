@@ -982,6 +982,24 @@ struct CameraScreen: View {
     @StateObject private var level = CameraLevel()
     @AppStorage("finnera.level.enabled") private var showLevel = false
     @State private var look = Look.natural
+    @State private var lookCategory = "全部"
+    @AppStorage("finnera.look.favorites") private var favoriteLooks = ""
+    private var favoriteSet: Set<String> { Set(favoriteLooks.split(separator: "|").map(String.init)) }
+    private var visibleLooks: [Look] {
+        switch lookCategory {
+        case "收藏": return Look.allCases.filter { favoriteSet.contains($0.rawValue) }
+        case "胶片": return [.film, .negative, .vintage, .mono]
+        case "数码": return [.natural, .ccd, .cool, .warm]
+        case "人像": return [.portrait, .soft]
+        case "电影": return [.cinema, .street, .mono]
+        default: return Look.allCases
+        }
+    }
+    private func toggleFavorite(_ item: Look) {
+        var set = favoriteSet
+        if set.contains(item.rawValue) { set.remove(item.rawValue) } else { set.insert(item.rawValue) }
+        favoriteLooks = set.sorted().joined(separator: "|")
+    }
     @State private var pinchStart: CGFloat?
     @State private var dragStart: CGFloat?
     @State private var showDial = false
@@ -1307,13 +1325,37 @@ struct CameraScreen: View {
                     }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
                     .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
-                ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 12) {
-                    ForEach(Look.allCases, id: \.self) { item in
-                        Button { withAnimation(motion) { look = item } } label: {
-                            Text(item.rawValue).font(.subheadline.weight(look == item ? .bold : .regular))
-                        }.modifier(CameraButton())
+                VStack(spacing: 6) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(["全部", "收藏", "胶片", "数码", "人像", "电影"], id: \.self) { category in
+                                Button { withAnimation(motion) { lookCategory = category } } label: {
+                                    Text(category).font(.caption.weight(lookCategory == category ? .semibold : .regular))
+                                        .padding(.horizontal, 10).frame(minHeight: 44)
+                                        .background(lookCategory == category ? Color.white.opacity(0.18) : Color.clear, in: Capsule())
+                                }.buttonStyle(.plain)
+                            }
+                        }
                     }
-                }.padding(4) }.disabled(videoMode)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            if visibleLooks.isEmpty { Text("长按风格即可收藏").font(.caption).padding(12) }
+                            ForEach(visibleLooks, id: \.self) { item in
+                                Button { withAnimation(motion) { look = item } } label: {
+                                    HStack(spacing: 5) {
+                                        Text(item.rawValue).font(.subheadline.weight(look == item ? .bold : .regular))
+                                        if favoriteSet.contains(item.rawValue) { Image(systemName: "star.fill").font(.caption2) }
+                                    }.frame(minHeight: 44)
+                                }.modifier(CameraButton())
+                                .contextMenu {
+                                    Button { toggleFavorite(item) } label: {
+                                        Label(favoriteSet.contains(item.rawValue) ? "取消收藏" : "收藏风格", systemImage: "star")
+                                    }
+                                }
+                            }
+                        }.padding(4)
+                    }
+                }.disabled(videoMode)
                 if camera.movieAvailable || dual {
                     HStack(spacing: 24) {
                         ForEach([false, true], id: \.self) { video in
