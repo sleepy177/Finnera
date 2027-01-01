@@ -510,6 +510,16 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private let portraitRenderer = PortraitRenderer()
     @Published var monitoring = Monitoring()
     private var aids = Monitoring()
+    @Published private(set) var subjectFrame: CGImage?
+    private var subjectActive = false
+    private var subjectGeneration = 0
+    private var streamGeneration = 0
+    func setSubjectPreview(_ enabled: Bool) {
+        subjectGeneration += 1
+        let generation = subjectGeneration
+        subjectFrame = nil
+        previewQueue.async { self.subjectActive = enabled; self.streamGeneration = generation }
+    }
     private var previewPortrait = PortraitSettings()
     private var revision = 0
     private var activeRevision = 0
@@ -566,22 +576,49 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard now - lastPreviewTime >= 1.0 / (hot ? 12 : 30.5) else { return }
         lastPreviewTime = now
         let needsFilter = aids.enabled || previewPortrait.enabled || previewStrength > 0 && (previewLook != .natural || previewTone != 0 || previewChroma != 0)
-        guard needsFilter || histogramEnabled else { return }
+        guard needsFilter || histogramEnabled || subjectActive else { return }
         guard previewDelivery.wait(timeout: .now()) == .success else { return }
         let scale = min(1, (hot ? 640 : 1080) / max(raw.extent.width, raw.extent.height))
         let small = raw.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let image = recorded?.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) ?? previewLook.process(portraitRenderer.render(small, settings: previewPortrait, live: true), strength: previewStrength, tone: previewTone, chroma: previewChroma, preview: true)
-        let frame = needsFilter ? previewContext.createCGImage(aids.overlay(image), from: image.extent) : nil
+        let subject = subjectActive ? previewContext.createCGImage(image, from: image.extent) : nil
+        var mainFrame: CGImage?
+        if needsFilter {
+            if !aids.enabled, let subject { mainFrame = subject }
+            else { mainFrame = previewContext.createCGImage(aids.overlay(image), from: image.extent) }
+        }
+        let frame = mainFrame
         var bins: [CGFloat]?
         if histogramEnabled && now - lastHistogramTime >= 0.2 { lastHistogramTime = now; bins = calculateHistogram(image) }
         let values = bins
-        let token = activeRevision
-        DispatchQueue.main.async { if self.revision == token, let frame = frame { self.filteredFrame = frame }; if let values = values { self.histogram = values }; self.previewDelivery.signal() }
+        let token = activeRevision, generation = streamGeneration
+        DispatchQueue.main.async {
+            defer { self.previewDelivery.signal() }
+            if self.revision == token, let frame { self.filteredFrame = frame }
+            if self.subjectGeneration == generation, let subject { self.subjectFrame = subject }
+            if let values { self.histogram = values }
+        }
     }
+    private var facing: [String: Bool] = [:]
+    private var mirrorCapture: Bool {
+        guard let device = input?.device else { return false }
+        return facing[device.uniqueID] ?? (device.position == .front)
+    }
+#if FINNERA_DUO_SDK
+    func updateDirections(_ directions: [String: Bool]) {
+        queue.async {
+            self.facing = directions
+            if let c = self.videoOutput.connection(with: .video), c.isVideoMirroringSupported {
+                c.automaticallyAdjustsVideoMirroring = false
+                c.isVideoMirrored = self.mirrorCapture
+            }
+        }
+    }
+#endif
     private func configurePreviewConnection() {
         guard let c = videoOutput.connection(with: .video) else { return }
         if c.isVideoOrientationSupported { c.videoOrientation = legacyOrientation }
-        if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = input?.device.position == .front }
+        if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = mirrorCapture }
     }
     private var input: AVCaptureDeviceInput?
     private var captureRecipe = Recipe()
@@ -934,7 +971,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             if #available(iOS 17.0, *), let connection = self.output.connection(with: .video), connection.isVideoRotationAngleSupported(self.captureAngle) { connection.videoRotationAngle = self.captureAngle }
             if let c = self.output.connection(with: .video) {
                 if #unavailable(iOS 17.0), c.isVideoOrientationSupported { c.videoOrientation = self.legacyOrientation }
-                if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = self.input?.device.position == .front }
+                if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = self.mirrorCapture }
             }
             let settings: AVCapturePhotoSettings
             if mode == .single {
@@ -1181,6 +1218,18 @@ struct CameraPreview: UIViewRepresentable {
         var action: (CGPoint) -> Void
         var rotation: AnyObject?
         var direction: AnyObject?
+#if FINNERA_DUO_SDK
+        var facing: [String: Bool] = [:]
+        func mirror(_ view: PreviewView) {
+            guard let c = view.preview.connection, c.isVideoMirroringSupported,
+                  let device = camera?.activeDevice else { return }
+            let value = facing[device.uniqueID] ?? (device.position == .front)
+            if c.isVideoMirrored != value {
+                c.automaticallyAdjustsVideoMirroring = false
+                c.isVideoMirrored = value
+            }
+        }
+#endif
         var observations: [NSKeyValueObservation] = []
         weak var monitoredDevice: AVCaptureDevice?
         init(_ action: @escaping (CGPoint) -> Void) { self.action = action }
@@ -1215,13 +1264,19 @@ struct CameraPreview: UIViewRepresentable {
         view.preview.session = session
 #if FINNERA_DUO_SDK
         if #available(iOS 27.1, *) {
-            context.coordinator.direction = AVCaptureDeviceDirectionCoordinator(
+            let listener = context.coordinator
+            listener.camera = controls
+            listener.direction = AVCaptureDeviceDirectionCoordinator(
                 view: view,
                 deviceTypes: [.builtInOuterUltraWideCamera, .builtInInnerUltraWideCamera, .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera],
-                changeHandler: { [weak view] map in
-                    // Keep the system-managed virtual front camera as the default.
-                    // Direction maps are delivered on the main actor.
-                    view?.setNeedsLayout()
+                changeHandler: { [weak view, weak listener] map in
+                    guard let listener, let view else { return }
+                    var facing: [String: Bool] = [:]
+                    for device in map.forwardFacingDeviceDescriptors { facing[device.uniqueID] = true }
+                    for device in map.backwardFacingDeviceDescriptors { facing[device.uniqueID] = false }
+                    listener.facing = facing
+                    listener.camera?.updateDirections(facing)
+                    listener.mirror(view)
                 }
             )
         }
@@ -1239,6 +1294,9 @@ struct CameraPreview: UIViewRepresentable {
     func updateUIView(_ view: PreviewView, context: Context) {
         context.coordinator.camera = controls
         context.coordinator.switchMode = switchMode
+#if FINNERA_DUO_SDK
+        if !context.coordinator.facing.isEmpty { context.coordinator.mirror(view) }
+#endif
         if #unavailable(iOS 17.0), let orientation = view.window?.windowScene?.interfaceOrientation, orientation != .unknown,
            let c = view.preview.connection, c.isVideoOrientationSupported {
             let angle: CGFloat = orientation == .landscapeLeft ? 180 : orientation == .landscapeRight ? 0 : orientation == .portraitUpsideDown ? 270 : 90
@@ -1645,6 +1703,8 @@ struct CameraScreen: View {
     @State private var showTutorial = false
     @State private var tutorialPage = 0
     @State private var showPro = false
+    @State private var subjectEnabled = false
+    @State private var subjectAvailable = false
     @State private var splitDual = false
     @State private var dual = false
     @State private var dualChanging = false
@@ -1982,6 +2042,9 @@ struct CameraScreen: View {
                             }
                         }
                         if dual { Toggle("双摄并排", isOn: $splitDual) }
+                        if subjectAvailable && !dual && camera.dataVideo {
+                            Toggle("外屏取景", isOn: $subjectEnabled)
+                        }
                         Button("相册") { showLibrary = true }.disabled(dual)
                         Button("影像手账") { showJournalLibrary = true }
                         Toggle("记录拍摄位置", isOn: $locationEnabled)
@@ -2135,7 +2198,7 @@ struct CameraScreen: View {
                 .position(x: proxy.size.width / 2, y: proxy.size.height / 2)
         }.ignoresSafeArea()
     }
-    private var cameraLayers: some View {
+    private var captureSurface: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             viewfinder
@@ -2158,8 +2221,36 @@ struct CameraScreen: View {
                     Capsule().fill(abs(level.angle) < 1.5 ? Color.green : Color.white).frame(width: 58, height: 3).rotationEffect(.degrees(level.angle))
                 }.allowsHitTesting(false).accessibilityLabel("水平仪")
             }
-            controlOverlay
         }
+    }
+    @ViewBuilder private var cameraLayers: some View {
+#if FINNERA_DUO_SDK
+        if #available(iOS 27.1, *) {
+            ArrangementView {
+                controlOverlay
+            } secondary: {
+                captureSurface
+            }
+            .arrangementViewStyle(.overlay)
+            .sceneAccessory {
+                CameraCaptureAccessory(isEnabled: $subjectEnabled) {
+                    SubjectPreview(camera: camera, ratio: videoMode ? 9.0 / 16.0 : effectiveRatio, countdown: countdown)
+                }
+                .onAvailabilityChange { available in
+                    subjectAvailable = available
+                    if !available { subjectEnabled = false }
+                }
+            }
+            .onChange(of: subjectEnabled) { camera.setSubjectPreview($0) }
+            .onChange(of: camera.ready) { if !$0 { subjectEnabled = false } }
+            .onChange(of: scenePhase) { if $0 != .active { subjectEnabled = false } }
+            .onDisappear { subjectEnabled = false; camera.setSubjectPreview(false) }
+        } else {
+            ZStack { captureSurface; controlOverlay }
+        }
+#else
+        ZStack { captureSurface; controlOverlay }
+#endif
     }
     private var presentedCamera: some View {
         cameraLayers

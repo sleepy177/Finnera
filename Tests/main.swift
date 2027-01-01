@@ -21,9 +21,9 @@ print("Framing tests passed")
 import AVFoundation
 import CoreImage
 
-func testRecording() throws {
+func testRecording() throws -> URL {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mov")
-    defer { try? FileManager.default.removeItem(at: url) }
+
     let recorder = try MovieRecorder(url: url, hevc: false, sound: false)
     let bounds = CGRect(x: 0, y: 0, width: 320, height: 240)
     let source = CIImage(color: CIColor(red: 0.5, green: 0.4, blue: 0.3)).cropped(to: bounds)
@@ -44,10 +44,15 @@ func testRecording() throws {
         done.signal()
     }
     assert(done.wait(timeout: .now() + 20) == .success)
-    let asset = AVURLAsset(url: url)
-    let tracks = asset.tracks(withMediaType: .video)
-    assert(tracks.count == 1 && tracks[0].naturalSize == bounds.size)
-    assert(asset.duration.seconds > 0 && asset.duration.seconds < 0.7)
-    print("Native H.264 and pause check passed", asset.duration.seconds)
+    return url
 }
-try testRecording()
+let url = try testRecording()
+defer { try? FileManager.default.removeItem(at: url) }
+let asset = AVURLAsset(url: url)
+let tracks = try await asset.loadTracks(withMediaType: .video)
+assert(tracks.count == 1)
+let size = try await tracks[0].load(.naturalSize)
+let duration = try await asset.load(.duration)
+assert(size == CGSize(width: 320, height: 240))
+assert(duration.seconds > 0 && duration.seconds < 0.7)
+print("Native H.264 and pause check passed", duration.seconds)
