@@ -307,11 +307,11 @@ struct JournalEditor: View {
     }
 }
 
-private struct JournalPicker: UIViewControllerRepresentable {
+struct JournalPicker: UIViewControllerRepresentable {
     let completion: ([UIImage])->Void
     func makeCoordinator() -> Coordinator { Coordinator(completion) }
     func makeUIViewController(context:Context) -> PHPickerViewController {
-        var config = PHPickerConfiguration(); config.filter = .images; config.selectionLimit = 3
+        var config = PHPickerConfiguration(); config.filter = .images; config.selectionLimit = 0
         let picker = PHPickerViewController(configuration:config); picker.delegate = context.coordinator; return picker
     }
     func updateUIViewController(_ uiViewController:PHPickerViewController,context:Context) {}
@@ -532,7 +532,7 @@ enum JournalCaptureArchive {
 private extension URL {
     var resourceValuesSafeDate: Date { (try? resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast }
 }
-private struct JournalAppPhotoPicker: View {
+struct JournalAppPhotoPicker: View {
     let recent: UIImage?
     let limit: Int
     let completion: ([UIImage]) -> Void
