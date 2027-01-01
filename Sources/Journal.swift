@@ -24,6 +24,7 @@ struct JournalEditor: View {
     var startsBlank = false
     var appPhoto: UIImage? = nil
     @State private var blankPrimary = false
+    @State private var pickingApp = false
     var resumeDraft = false
     var existingURL: URL? = nil
     @State private var newID = UUID()
@@ -117,7 +118,7 @@ struct JournalEditor: View {
                     Menu("相纸") { ForEach(0..<3) { i in Button(["无","白边","黑边"][i]) { frameStyle = i } } }
                     Menu("导入照片") {
                         Button("系统相册") { replaceExtras = false; picking = true }
-                        Button("App 内最近照片") { if let appPhoto { extras.append(appPhoto) } }.disabled(appPhoto == nil)
+                        Button("App 内照片") { pickingApp = true }
                     }.disabled(extras.count >= 3)
                     if !extras.isEmpty {
                         Button("替换附图") { replaceExtras = true; picking = true }
@@ -153,6 +154,13 @@ struct JournalEditor: View {
          .onChange(of: width) { _ in updateInk() }
          .interactiveDismissDisabled()
          .onChange(of: phase) { if $0 == .inactive && !invalidDraft { saveDraft() } }
+         .sheet(isPresented: $pickingApp) {
+            JournalAppPhotoPicker(recent: appPhoto, limit: max(0, 3 - extras.count)) { images in
+                extras.append(contentsOf: images.prefix(max(0, 3 - extras.count)))
+                selectedPhoto = 0
+                pickingApp = false
+            }
+         }
          .sheet(isPresented: $picking) {
             JournalPicker { images in
                 if !images.isEmpty {
@@ -500,5 +508,107 @@ private struct JournalTransformControls: View {
             }
             HStack { Text("旋转"); Slider(value: $value.angle, in: -180...180) }
         }.padding(.horizontal)
+    }
+}
+
+
+// Full-resolution local archive of successfully saved Finnera captures.
+enum JournalCaptureArchive {
+    static var folder: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("JournalCaptureArchive", isDirectory: true)
+    }
+    static func store(_ data: Data) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: folder.appendingPathComponent(UUID().uuidString).appendingPathExtension("jpg"), options: .atomic)
+    }
+    static func files() -> [URL] {
+        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? []
+        return urls.filter { $0.pathExtension == "jpg" }.sorted {
+            ($0.resourceValuesSafeDate) > ($1.resourceValuesSafeDate)
+        }
+    }
+}
+private extension URL {
+    var resourceValuesSafeDate: Date { (try? resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast }
+}
+private struct JournalAppPhotoPicker: View {
+    let recent: UIImage?
+    let limit: Int
+    let completion: ([UIImage]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var files: [URL] = []
+    @State private var selected: [URL] = []
+    @State private var useRecent = false
+    @State private var loading = false
+    @State private var error = ""
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 4)], spacing: 4) {
+                    if let recent {
+                        tile(recent, chosen: useRecent) {
+                            if useRecent { useRecent = false }
+                            else if selected.count < limit { useRecent = true }
+                        }
+                    }
+                    ForEach(files, id: \.self) { url in
+                        JournalArchiveTile(url: url, chosen: selected.contains(url)) {
+                            if let index = selected.firstIndex(of: url) { selected.remove(at: index) }
+                            else if selected.count + (useRecent ? 1 : 0) < limit { selected.append(url) }
+                        }
+                    }
+                }.padding(8)
+                if files.isEmpty && recent == nil { Text("暂无 App 内照片").foregroundStyle(.secondary).padding() }
+                if !error.isEmpty { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("App 内照片")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(loading) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("导入 (\(selected.count + (useRecent ? 1 : 0)))") {
+                        loading = true
+                        let urls = selected
+                        let first = useRecent ? recent : nil
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let images = urls.compactMap { UIImage(contentsOfFile: $0.path) }
+                            DispatchQueue.main.async {
+                                loading = false
+                                guard images.count == urls.count else { error = "部分照片无法读取，请重新选择"; return }
+                                completion((first.map { [$0] } ?? []) + images)
+                            }
+                        }
+                    }.disabled(loading || (selected.isEmpty && !useRecent))
+                }
+            }
+            .task { files = JournalCaptureArchive.files() }
+        }
+    }
+    private func tile(_ image: UIImage, chosen: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(uiImage: image).resizable().scaledToFill().frame(height: 100).frame(maxWidth: .infinity).clipped()
+                .overlay(alignment: .topTrailing) { Image(systemName: chosen ? "checkmark.circle.fill" : "circle").padding(6).foregroundStyle(.white) }
+        }.buttonStyle(.plain)
+    }
+}
+private struct JournalArchiveTile: View {
+    let url: URL
+    let chosen: Bool
+    let action: () -> Void
+    @State private var thumbnail: CGImage?
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Color.gray.opacity(0.15)
+                if let thumbnail { Image(decorative: thumbnail, scale: 1).resizable().scaledToFill() }
+            }.frame(height: 100).frame(maxWidth: .infinity).clipped()
+                .overlay(alignment: .topTrailing) { Image(systemName: chosen ? "checkmark.circle.fill" : "circle").padding(6).foregroundStyle(.white) }
+        }.buttonStyle(.plain)
+            .task {
+                thumbnail = await Task.detached(priority: .utility) {
+                    guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil as CGImage? }
+                    return PrintFrame.thumbnail(data, limit: 240)
+                }.value
+            }
     }
 }
