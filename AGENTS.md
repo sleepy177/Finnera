@@ -9,3 +9,8 @@ Support iPhone Duo inner/outer displays and resizing, side controls for compact 
 - Support dynamic sensor aspect ratio, independent preview/capture rotation, mirroring, and hardware-gated MultiCam still/video composition. Disable unavailable actions with clear feedback. Preserve iOS 15 compatibility.
 - Validate SDK signatures against installed SDK, device Release build, and physical-device pose transitions before marking any feature complete. No simulator.
 - Official references: https://developer.apple.com/documentation/technologyoverviews/preparing-your-app-for-iphone-duo ; https://developer.apple.com/videos/play/tech-talks/111465/ ; https://developer.apple.com/documentation/avfoundation/registering-a-camera-capture-accessory-on-iphone-duo
+
+## 2027-01-01 source audit
+- Commit e147261be93fb7d8e393bf883988a6f3fb036b6a: prevent duplicate photo saves, disable discard during save, snapshot manual exposure state before device queue dispatch. Source review only; device build and runtime verification pending.
+- Run 20 failed before compilation: hosted Xcode 26.6, iPhoneOS SDK 26.5; Duo gate requires 27.1. Do not claim Duo API verification or IPA delivery.
+- Remaining: actual SDK signature audit, lifecycle and session handoff, preview/capture framing, durable unsaved photo recovery, live filtering, MultiCam still/video outputs and physical-device tests. Current MultiCam is preview only.
