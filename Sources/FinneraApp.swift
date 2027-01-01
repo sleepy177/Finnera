@@ -298,12 +298,18 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private let output = AVCapturePhotoOutput()
     @Published var liveEnabled = false
     @Published private(set) var liveAvailable = false
+    @Published var stack = CaptureStack.single
+    @Published private(set) var canBracket = false
+    private var activeStack = CaptureStack.single
+    private var frames: [ExposureFrame] = []
     private var liveCapture = false
     private var pairedDraft = false
     private var liveStill: Data?
     private var liveMovie: URL?
     private static var liveURL: URL { draftURL.deletingLastPathComponent().appendingPathComponent("FinneraLive.mov") }
     private func refreshLiveSupport() {
+        let brackets = output.maxBracketedCapturePhotoCount >= 3 && output.availablePhotoCodecTypes.contains(.jpeg)
+        DispatchQueue.main.async { self.canBracket = brackets; if !brackets { self.stack = .single } }
         let supported = output.isLivePhotoCaptureSupported
         if supported && !output.isLivePhotoCaptureEnabled { output.isLivePhotoCaptureEnabled = true }
         DispatchQueue.main.async { self.liveAvailable = supported; if !supported { self.liveEnabled = false } }
@@ -430,7 +436,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func acceptDualPhoto(_ data: Data) {
         guard !unsaved else { message = "请先处理上一张照片"; return }
         shotDate = Date(); shotLocation = captureLocation.current
-        recipe = Recipe(); photo = data; original = data; unsaved = true
+        fused = nil; recipe = Recipe(); photo = data; original = data; unsaved = true
         do { try persistDraft(data, original: data) } catch { message = error.localizedDescription }
     }
     func acceptDualMovie(_ url: URL) {
@@ -528,12 +534,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private var input: AVCaptureDeviceInput?
     private var captureRecipe = Recipe()
     private(set) var recipe = Recipe()
+    private var fused: Data?
+    var editSource: Data? { fused ?? original }
     var canEdit: Bool { original != nil && !pairedDraft && !busy && !recording }
     func develop(_ settings: Recipe) {
-        guard canEdit, let original else { return }
+        guard canEdit, let original, let source = editSource else { return }
         busy = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let output = settings.render(original)
+            let output = settings.render(source)
             DispatchQueue.main.async {
                 defer { self.busy = false }
                 guard let output else { self.message = "处理失败，已保留原片"; return }
@@ -554,12 +562,14 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         if let data = try? Data(contentsOf: Self.draftURL), let draft = try? PropertyListDecoder().decode([String: Data].self, from: data), let image = draft["photo"] {
             if let d = draft["date"], let dates = try? PropertyListDecoder().decode([Date].self,from:d), let date = dates.first { shotDate = date }
             if let d = draft["location"], let c = try? PropertyListDecoder().decode([Double].self,from:d), c.count == 2 { shotLocation = CLLocation(latitude:c[0],longitude:c[1]) }
+            fused = draft["fusion"]
             if let data = draft["recipe"], let settings = try? PropertyListDecoder().decode(Recipe.self, from: data) { recipe = settings }
             photo = image; original = draft["original"]; unsaved = true; pairedDraft = draft["live"] != nil && FileManager.default.fileExists(atPath: Self.liveURL.path)
         }
     }
     private func persistDraft(_ image: Data, original: Data?) throws {
         var draft = ["photo": image]
+        draft["fusion"] = fused
         draft["recipe"] = try PropertyListEncoder().encode(recipe)
         draft["date"] = try? PropertyListEncoder().encode([shotDate])
         if let l = shotLocation { draft["location"] = try? PropertyListEncoder().encode([l.coordinate.latitude,l.coordinate.longitude]) }
@@ -779,6 +789,10 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
         shotDate = Date(); shotLocation = captureLocation.current
         busy = true; message = ""
+        let mode = stack
+        guard mode == .single || (!manualExposure && !liveEnabled && !flash && canBracket) else {
+            busy = false; message = "多帧模式需要自动曝光，请关闭闪光灯和实况"; return
+        }
         let useFlash = flash
         let useLive = liveEnabled
         let settingsSnapshot = Recipe(look: look, strength: strength, tone: tone, chroma: chroma, ratio: ratio, portrait: portrait)
@@ -794,8 +808,21 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 if #unavailable(iOS 17.0), c.isVideoOrientationSupported { c.videoOrientation = self.legacyOrientation }
                 if c.isVideoMirroringSupported { c.automaticallyAdjustsVideoMirroring = false; c.isVideoMirrored = self.input?.device.position == .front }
             }
-            let settings = AVCapturePhotoSettings()
-            settings.photoQualityPrioritization = .quality
+            let settings: AVCapturePhotoSettings
+            if mode == .single {
+                settings = AVCapturePhotoSettings()
+                settings.photoQualityPrioritization = .quality
+            } else {
+                guard let device = self.input?.device, self.output.maxBracketedCapturePhotoCount >= 3,
+                      let stack = mode.settings(device: device) else {
+                    DispatchQueue.main.async { self.busy = false; self.message = "当前镜头不支持多帧曝光" }
+                    return
+                }
+                settings = stack
+                DispatchQueue.main.async { self.message = "请保持稳定 · 0/3" }
+            }
+            self.frames.removeAll()
+            self.activeStack = mode
             if useLive && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized && self.audioInput == nil, let mic = AVCaptureDevice.default(for: .audio), let input = try? AVCaptureDeviceInput(device: mic) {
                 self.session.beginConfiguration(); if self.session.canAddInput(input) { self.session.addInput(input); self.audioInput = input }; self.session.commitConfiguration(); self.refreshLiveSupport()
             }
@@ -810,41 +837,74 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
         let original = photo.fileDataRepresentation()
         if liveCapture { liveStill = error == nil ? original : nil; return }
-        let snapshot = captureRecipe
-        let data = original.flatMap(snapshot.render)
-        DispatchQueue.main.async {
-            self.busy = false
-            if let result = data ?? original {
-                if data == nil || error != nil { self.message = "处理失败，已保留原片" }
-                self.recipe = snapshot
-                self.photo = result; self.original = original; self.unsaved = true
-                do { try self.persistDraft(result, original: original) } catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)" }
+        if let original {
+            let bias = (photo.bracketSettings as? AVCaptureAutoExposureBracketedStillImageSettings)?.exposureTargetBias ?? 0
+            frames.append(ExposureFrame(data: original, bias: bias))
+            if activeStack != .single {
+                let count = frames.count
+                DispatchQueue.main.async { self.message = count == 3 ? "正在对齐合成…" : "请保持稳定 · \(count)/3" }
             }
-            else { self.message = error?.localizedDescription ?? "照片处理失败" }
+        }
+    }
+
+    private func resolveStill(_ error: Error?) {
+        let snapshot = captureRecipe, mode = activeStack
+        let captured = frames
+        frames.removeAll()
+        guard let original = captured.first?.data else {
+            DispatchQueue.main.async { self.busy = false; self.message = error?.localizedDescription ?? "未收到有效照片" }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var base: Data?
+            if mode != .single, captured.count == 3, let merged = Fusion.combine(captured, mode: mode) {
+                base = Look.context.jpegRepresentation(of: merged, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.99])
+            }
+            let master = base
+            let data = snapshot.render(master ?? original)
+            DispatchQueue.main.async {
+                defer { self.busy = false }
+                self.message = mode != .single && master == nil ? "无法可靠合成，已保留单帧" : ""
+                if data == nil { self.message = "处理失败，已保留原片" }
+                self.recipe = snapshot
+                self.fused = master
+                self.photo = data ?? original
+                self.original = original
+                self.unsaved = true
+                do { try self.persistDraft(data ?? original, original: original) }
+                catch { self.message = "草稿写入失败，请立即保存照片：\(error.localizedDescription)" }
+            }
         }
     }
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingLivePhotoToMovieFileAt outputFileURL: URL, duration: CMTime, photoDisplayTime: CMTime, resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
         if error == nil { liveMovie = outputFileURL } else { try? FileManager.default.removeItem(at: outputFileURL) }
     }
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
-        guard liveCapture else { return }
+        guard liveCapture else { resolveStill(error); return }
         let still = liveStill, movie = liveMovie
         liveCapture = false; liveStill = nil; liveMovie = nil
         DispatchQueue.main.async {
             defer { self.busy = false }
-            guard error == nil, let still = still, let movie = movie else { if let movie = movie { try? FileManager.default.removeItem(at: movie) }; self.message = error?.localizedDescription ?? "实况照片拍摄失败"; return }
+            guard error == nil, let still = still, let movie = movie else {
+                if let movie { try? FileManager.default.removeItem(at: movie) }
+                if let still { self.acceptDualPhoto(still); self.message = "实况视频不可用，已保留照片" }
+                else { self.message = error?.localizedDescription ?? "实况照片拍摄失败" }
+                return
+            }
             do {
                 try FileManager.default.createDirectory(at: Self.liveURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if FileManager.default.fileExists(atPath: Self.liveURL.path) { try FileManager.default.removeItem(at: Self.liveURL) }
                 try FileManager.default.moveItem(at: movie, to: Self.liveURL)
+                self.fused = nil
                 self.recipe = Recipe()
                 self.pairedDraft = true
                 try self.persistDraft(still, original: still)
                 self.photo = still; self.original = still; self.unsaved = true; self.message = "实况照片已拍摄"
-            } catch { self.pairedDraft = false; try? FileManager.default.removeItem(at: Self.liveURL); self.message = error.localizedDescription }
+            } catch { self.pairedDraft = false; self.acceptDualPhoto(still); self.message = error.localizedDescription }
         }
     }
-    func discard() { guard !busy else { return }; do { try removeDraft(); if FileManager.default.fileExists(atPath: Self.liveURL.path) { try FileManager.default.removeItem(at: Self.liveURL) }; pairedDraft = false; unsaved = false; photo = nil; original = nil; message = "" } catch { message = error.localizedDescription } }
+    func discard() { guard !busy else { return }; do { try removeDraft(); if FileManager.default.fileExists(atPath: Self.liveURL.path) { try FileManager.default.removeItem(at: Self.liveURL) }; pairedDraft = false; unsaved = false; photo = nil; original = nil; fused = nil; message = "" } catch { message = error.localizedDescription } }
     func flip() {
         guard ready, !busy, !switching, !recording else { return }
         switching = true
@@ -1440,7 +1500,7 @@ struct CameraScreen: View {
                     Button("保存到相册") { camera.save() }.disabled(camera.busy || !camera.unsaved)
                 }.padding()
             }.sheet(isPresented: $editing) {
-                if let data = camera.original {
+                if let data = camera.editSource {
                     DevelopView(original: data, recipe: camera.recipe) { settings in
                         showOriginal = false
                         camera.develop(settings)
@@ -1559,16 +1619,21 @@ struct CameraScreen: View {
                     Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
                     Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle(); showColorFineTune = false } } label: { HStack(spacing: 5) { Image(systemName: "camera.filters"); if look != .natural { Text(look.rawValue).font(.caption).lineLimit(1) } }.foregroundColor(showPalette ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("摄影风格").disabled(dual || dualChanging || !camera.dataVideo || camera.liveEnabled)
                     Menu {
-                        if !videoMode {
+                        if !videoMode && !dual {
+                            if camera.canBracket && !camera.liveEnabled {
+                                Picker("多帧拍摄", selection: $camera.stack) {
+                                    ForEach(CaptureStack.allCases, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
+                                }
+                            }
                             Menu("定时拍摄") { ForEach([0, 3, 10], id: \.self) { seconds in Button { timerSeconds = seconds } label: { if timerSeconds == seconds { Label(seconds == 0 ? "关闭" : "\(seconds) 秒", systemImage: "checkmark") } else { Text(seconds == 0 ? "关闭" : "\(seconds) 秒") } } } }.disabled(countdown > 0)
-                            Menu("拍摄比例") {
+                            if !camera.liveEnabled { Menu("拍摄比例") {
                                 Button("相机默认") { selectedRatio = nil }
                                 Button("1:1") { selectedRatio = 1 }
                                 Button("4:3") { selectedRatio = 3.0 / 4.0 }
                                 Button("3:2") { selectedRatio = 2.0 / 3.0 }
                                 Button("16:9") { selectedRatio = 9.0 / 16.0 }
                                 Button("XPan · 65:24") { selectedRatio = 24.0 / 65.0 }
-                            }
+                            } }
                         } else {
                             if camera.dataVideo && !dual { Toggle("HEVC · 关闭时使用 H.264", isOn: $camera.hevc) }
                             if !dual {
@@ -1583,13 +1648,13 @@ struct CameraScreen: View {
                     } label: { Image(systemName: "ellipsis.circle").frame(minWidth: 44, minHeight: 44) }.modifier(CameraButton()).accessibilityLabel("拍摄设置").disabled(camera.recording || dualCapture.recording || dualCapture.busy || camera.busy || dualChanging)
                     if camera.pendingMovie != nil { Button { camera.saveMovie() } label: { Label("保存录像", systemImage: "square.and.arrow.down") }.modifier(CameraButton()).disabled(camera.busy) }
                     if camera.liveAvailable && !dual && !videoMode {
-                        Button { camera.liveEnabled.toggle(); if camera.liveEnabled { showPalette = false; look = .natural; tone = 0; chroma = 0; selectedRatio = nil } } label: { Image(systemName: camera.liveEnabled ? "livephoto" : "livephoto.slash").foregroundColor(camera.liveEnabled ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("实况照片").disabled(camera.busy || camera.switching)
+                        Button { camera.liveEnabled.toggle(); if camera.liveEnabled { camera.stack = .single; showPalette = false; look = .natural; tone = 0; chroma = 0; selectedRatio = nil } } label: { Image(systemName: camera.liveEnabled ? "livephoto" : "livephoto.slash").foregroundColor(camera.liveEnabled ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel("实况照片").disabled(camera.busy || camera.switching)
                     }
                     if camera.recording && camera.dataVideo {
                         Button { camera.pauseMovie() } label: { Image(systemName: camera.paused ? "play.fill" : "pause.fill") }
                             .modifier(CameraButton()).accessibilityLabel(camera.paused ? "继续录像" : "暂停录像")
                     }
-                    if camera.flashAvailable && !videoMode && !dual {
+                    if camera.flashAvailable && !videoMode && !dual && camera.stack == .single {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
                     }
                     Spacer()
@@ -1614,6 +1679,9 @@ struct CameraScreen: View {
                 ZStack {
             VStack {
                 topControls
+                if camera.stack != .single && !videoMode && !dual {
+                    Button(camera.stack.rawValue + " ×3  ·  关闭") { camera.stack = .single }.modifier(CameraButton()).disabled(camera.busy)
+                }
                 if showHistogram && !dual {
                     HStack(spacing: 1) {
                         ForEach(Array(camera.histogram.enumerated()), id: \.offset) { item in
@@ -1723,6 +1791,9 @@ struct CameraScreen: View {
     }
     private var colorMonitoredCamera: some View {
         monitoredCamera
+            .onChange(of: camera.stack) { mode in
+                if mode != .single { camera.flash = false; camera.manualExposure = false; camera.applyExposure() }
+            }
             .onChange(of: camera.portrait) { _ in refreshLiveLook() }
             .onChange(of: camera.liveEnabled) { _ in refreshLiveLook() }
             .onChange(of: look) { _ in refreshLiveLook() }
