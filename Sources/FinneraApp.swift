@@ -2815,44 +2815,61 @@ private struct FinneraTutorial: View {
     private let titles = ["欢迎使用 Finnera","取景与变焦","摄影风格与调色盘","对焦与曝光","双摄构图","实况照片","影像手账","照片信息与隐私","特殊相机","照片与录像"]
     private let icons = ["camera.aperture","camera","camera.filters","slider.horizontal.3","rectangle.on.rectangle","livephoto","pencil.and.outline","info.circle","camera.aperture","photo.on.rectangle"]
     private let details = ["在设备上完成拍摄与创作。","切换照片与录像，点击取景对焦，捏合或选择焦段。","点击摄影风格展开分类，长按收藏；精细调色可调整强度、影调和色彩。","在专业面板调节设备支持的 ISO、快门、曝光、对焦与白平衡。","支持的设备可开启双摄，拖动、捏合小窗，双击交换主副画面。","支持的拍摄配置可开启实况照片；开启后部分风格和画幅不可用。","拍摄后打开照片预览，进入影像手账，添加手写、文字、装饰与拼贴，再独立保存。","点击照片信息按钮查看机型、摄影参数和位置。定位默认关闭，可在设置中授权。","点击顶部相机型号选择原生、CCD、胶片或人像相机。特殊机身具有独立布局。","底部选择照片或录像，中央快门拍摄，左下角查看照片，右下角切换镜头。"]
+    private let chapters = [1, 2, 8, 3, 6]
+    private let chapterTitles = ["全新 Finnera 相机", "拍出专属风格", "不止一种相机", "掌控每一刻", "把照片变成记忆"]
+    private let chapterDetails = ["点击取景对焦，滑动焦段，让拍摄回归直觉。", "选择胶片或数码风格，在调色盘中找到自己的色彩。", "从原生相机到复古 CCD，选择不同的机身与成像风格。", "调整曝光，探索双摄构图与实况照片。", "拍摄、编辑、手写记录。定位与其他权限由你决定。"]
+    private var lesson: Int { chapters[min(max(page, 0), chapters.count - 1)] }
     var body: some View {
-        VStack(spacing:16) {
-            HStack { Text("\(page+1) / \(titles.count)").font(.caption.monospacedDigit()).foregroundColor(.secondary); Spacer(); Button("跳过") { endPractice(); finish() }.modifier(CameraButton()) }
-            ProgressView(value:Double(page+1),total:Double(titles.count))
-            TabView(selection:$page) {
-                ForEach(titles.indices,id:\.self) { index in
+        VStack(spacing: 0) {
+            HStack {
+                Button { endPractice(); finish() } label: {
+                    Image(systemName: "xmark").font(.system(size: 17)).frame(width: 44, height: 44)
+                }.accessibilityLabel("关闭教程")
+                Spacer()
+                Button(page == chapters.count - 1 ? "开始拍摄" : "下一项") {
+                    if page >= chapters.count - 1 { endPractice(); finish() }
+                    else { withAnimation(.easeInOut(duration: 0.25)) { page += 1 } }
+                }.frame(minHeight: 44)
+            }.buttonStyle(.plain).padding(.horizontal, 16)
+            TabView(selection: $page) {
+                ForEach(chapters.indices, id: \.self) { index in
                     ScrollView {
-                        VStack(spacing:20) {
-                            Image(systemName:icons[index]).font(.system(size:52,weight:.light)).frame(height:72)
-                            Text(LocalizedStringKey(titles[index])).font(.title.bold()).multilineTextAlignment(.center)
-                            Text(LocalizedStringKey(details[index])).font(.body).multilineTextAlignment(.center).foregroundColor(.secondary)
-                            demo(index)
-                        }.frame(maxWidth:440).padding(16).frame(maxWidth:.infinity)
+                        VStack(alignment: .leading, spacing: 24) {
+                            Text(chapterTitles[index]).font(.system(.largeTitle, design: .default, weight: .bold))
+                            Text(chapterDetails[index]).font(.body).foregroundStyle(.white.opacity(0.78))
+                            VStack(spacing: 20) {
+                                demo(chapters[index])
+                                if index == 3 { demo(4); demo(5) }
+                                if index == 4 { demo(7); demo(9) }
+                            }.frame(maxWidth: 440).frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
+                        }.frame(maxWidth: 560).padding(.horizontal, 28).padding(.top, 30).frame(maxWidth: .infinity, alignment: .top)
                     }.modifier(SoftCameraEdges()).tag(index)
                 }
-            }.tabViewStyle(.page(indexDisplayMode:.never))
-            HStack {
-                if page > 0 { Button("上一步") { withAnimation { page -= 1 } }.modifier(CameraButton()) }
-                Spacer()
-                Button(page == titles.count-1 ? "开始拍摄" : "下一步") {
-                    if page == titles.count-1 { endPractice(); finish() } else { withAnimation { page += 1 } }
-                }.modifier(CameraButton())
-            }
-        }.padding(24).preferredColorScheme(.dark)
+            }.tabViewStyle(.page(indexDisplayMode: .never))
+            HStack(spacing: 0) {
+                ForEach(chapters.indices, id: \.self) { index in
+                    Button { withAnimation(.easeInOut(duration: 0.25)) { page = index } } label: {
+                        Circle().fill(page == index ? Color.white : Color.white.opacity(0.35))
+                            .frame(width: 8, height: 8).frame(width: 24, height: 44)
+                    }.buttonStyle(.plain).accessibilityLabel("第 \(index + 1) 页")
+                        .accessibilityAddTraits(page == index ? .isSelected : [])
+                }
+            }.padding(.bottom, 12)
+        }.background(Color(white: 0.125).ignoresSafeArea())
+        .foregroundColor(.white).preferredColorScheme(.dark)
+        .onAppear { page = min(max(page, 0), chapters.count - 1) }
         .onDisappear { endPractice() }
         .onChange(of: sampleTone) { _ in refreshPracticeGrade() }
         .onChange(of: sampleChroma) { _ in refreshPracticeGrade() }
         .onChange(of: sampleStrength) { _ in refreshPracticeGrade() }
-        .onChange(of:page) { value in
-            Feedback.selection()
-            endPractice()
-        }
-        .onChange(of:sampleZoom) { value in if practiceCamera && page == 1 { camera.setZoom(CGFloat(value),animated:false) } }
-        .onChange(of:sampleExposure) { value in if practiceCamera && page == 3 { camera.applyBias(Float(value)) } }
-        .onChange(of:sampleLook) { value in if practiceCamera && page == 2 { refreshPracticeGrade(); Feedback.selection() } }
+        .onChange(of: page) { _ in Feedback.selection(); endPractice() }
+        .onChange(of: sampleZoom) { value in if practiceCamera && lesson == 1 { camera.setZoom(CGFloat(value), animated: false) } }
+        .onChange(of: sampleExposure) { value in if practiceCamera && lesson == 3 { camera.applyBias(Float(value)) } }
+        .onChange(of: sampleLook) { _ in if practiceCamera && lesson == 2 { refreshPracticeGrade(); Feedback.selection() } }
     }
     private func refreshPracticeGrade() {
-        guard practiceCamera, page == 2 else { return }
+        guard practiceCamera, lesson == 2 else { return }
         camera.updateLiveLook([.natural,.film,.ccd,.portrait][sampleLook], strength: sampleStrength, tone: sampleTone, chroma: sampleChroma)
     }
     private func beginPractice() {
@@ -2871,7 +2888,7 @@ private struct FinneraTutorial: View {
     }
     private var practicePreview: some View {
         CameraPreview(session:camera.session,onFocus:{ camera.focusAt($0) },device:camera.activeDevice,onRotation:{ camera.updateCaptureAngle($0) },onPreviewRotation:{ camera.updatePreviewAngle($0) })
-            .overlay { if page == 2, let frame = camera.filteredFrame { Image(decorative:frame,scale:1).resizable().scaledToFill().allowsHitTesting(false) } }
+            .overlay { if lesson == 2, let frame = camera.filteredFrame { Image(decorative:frame,scale:1).resizable().scaledToFill().allowsHitTesting(false) } }
             .frame(height:180).clipped().clipShape(RoundedRectangle(cornerRadius:18))
     }
     @ViewBuilder private func demo(_ index:Int) -> some View {
