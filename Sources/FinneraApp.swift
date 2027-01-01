@@ -163,7 +163,7 @@ enum Look: String, CaseIterable, Codable {
             let masked = smooth.applyingFilter("CIBlendWithAlphaMask", parameters: [kCIInputBackgroundImageKey: result, kCIInputMaskImageKey: skin])
             result = masked.cropped(to: extent)
         }
-        if self == .film || self == .soft {
+        if self == .soft {
             let bloom = CIFilter.bloom()
             bloom.inputImage = result.clampedToExtent()
             bloom.radius = Float(max(extent.width, extent.height) / 250)
@@ -234,7 +234,8 @@ enum FilmResponse {
             // Beer-Lambert transmittance followed by provisional scanner inversion.
             let t = pow(10,-d), tb = pow(10,-black), tw = pow(10,-white)
             let normalized = max(0,min(1,(tb-t)/max(0.0001,tb-tw)))
-            return pow(normalized, vivid ? 1.12 : 1.06)
+            // Preserve scene midtones; the provisional scanner curve otherwise lifts them excessively.
+            return min(1, max(0, x * 0.80 + normalized * 0.20))
         }
         for b in 0..<n { for g in 0..<n { for r in 0..<n {
             let rf = Float(r)/Float(n-1), gf = Float(g)/Float(n-1), bf = Float(b)/Float(n-1)
@@ -414,7 +415,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         previewQueue.async { self.finishStream("录像中断，请检查已录制片段") }
     }
     func toggleRecording() {
-        guard ready, !busy, !switching, movieAvailable else { return }
+        guard ready, !busy, !switching, movieAvailable else { message = "相机正在准备或当前模式不支持录像"; return }
         if recording {
             busy = true
             if dataVideo { previewQueue.async { self.finishStream() } }
@@ -953,7 +954,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func stop(completion: (() -> Void)? = nil) { cancelDevelopment(); setTorch(false); ready = false; queue.async { self.wantsRunning = false; self.stopStream(); if self.movieOutput.isRecording { self.movieOutput.stopRecording() }; self.session.stopRunning(); DispatchQueue.main.async { self.ready = false; completion?() } } }
     private var remaining = 0
     func capture(_ look: Look, strength: Double, tone: Double, chroma: Double, ratio: CGFloat?, series: Int = 0) {
-        guard ready, !busy, !switching, !recording else { return }
+        guard ready, !busy, !switching, !recording else { message = "相机正在准备或处理，请稍后重试"; return }
         guard !unsaved else { message = "请先保存或明确放弃上一张照片"; return }
         remaining = series
         cancelDevelopment()
@@ -1084,7 +1085,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     }
     func discard() { guard !busy else { return }; do { try removeDraft(); if FileManager.default.fileExists(atPath: Self.liveURL.path) { try FileManager.default.removeItem(at: Self.liveURL) }; pairedDraft = false; unsaved = false; photo = nil; original = nil; fused = nil; message = "" } catch { message = error.localizedDescription } }
     func flip() {
-        guard ready, !busy, !switching, !recording else { return }
+        guard ready, !busy, !switching, !recording else { message = "相机正在准备或处理，请稍后重试"; return }
         switching = true
         setTorch(false)
         let next: AVCaptureDevice.Position = front ? .back : .front
@@ -2382,11 +2383,11 @@ struct CameraScreen: View {
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 if showPalette && showColorFineTune {
-                    if sideControls { Button("返回风格") { showColorFineTune = false } }
+                    Button("返回风格") { withAnimation(motion) { showColorFineTune = false } }.modifier(CameraButton())
                     FinneraColorFineTune(tone: $tone, chroma: $chroma, strength: $strength, compact: sideControls)
                         .transition(reduceMotion ? .opacity : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
-                if showPalette && !camera.liveEnabled && !(sideControls && showColorFineTune) {
+                if showPalette && !camera.liveEnabled && !showColorFineTune {
                 lookPalette
                 }
                 modeBar
@@ -2769,16 +2770,17 @@ private struct FinneraColorFineTune: View {
                             let w = geo.size.width
                             let h = geo.size.height
                             ZStack {
-                                RoundedRectangle(cornerRadius: 16).fill(.regularMaterial)
+                                RoundedRectangle(cornerRadius: 16).fill(LinearGradient(colors: [.gray, .black], startPoint: .topLeading, endPoint: .bottomTrailing))
                                 Path { p in
-                                    for i in 1..<8 {
-                                        let x = w * CGFloat(i) / 8
-                                        let y = h * CGFloat(i) / 8
-                                        p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: h))
-                                        p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: w, y: y))
+                                    for row in 1..<12 {
+                                        for col in 1..<12 {
+                                            let x = w * CGFloat(col) / 12
+                                            let y = h * CGFloat(row) / 12
+                                            p.addEllipse(in: CGRect(x: x - 0.65, y: y - 0.65, width: 1.3, height: 1.3))
+                                        }
                                     }
-                                }.stroke(.white.opacity(0.15), lineWidth: 0.5)
-                                Circle().fill(.white).frame(width: 20, height: 20)
+                                }.fill(.white.opacity(0.32))
+                                Circle().fill(.white).frame(width: 12, height: 12)
                                     .position(x: 10 + (w - 20) * CGFloat((chroma + 1) / 2), y: 10 + (h - 20) * CGFloat((1 - tone) / 2))
                             }.clipShape(RoundedRectangle(cornerRadius: 16))
                             .gesture(DragGesture(minimumDistance: 0).onChanged { v in
@@ -2789,7 +2791,7 @@ private struct FinneraColorFineTune: View {
                                 chroma = min(1.0, max(-1.0, normalizedX * 2.0 - 1.0))
                                 tone = min(1.0, max(-1.0, 1.0 - normalizedY * 2.0))
                             })
-                        }.frame(height: compact ? 76 : 110)
+                        }.frame(width: compact ? 92 : 110, height: compact ? 92 : 110)
                         Slider(value: $strength, in: 0...1).accessibilityLabel("风格强度")
                     }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
                     
