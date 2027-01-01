@@ -2589,12 +2589,13 @@ struct CameraScreen: View {
     private var retroCamera: some View {
         GeometryReader { geo in
             let landscape = geo.size.width > geo.size.height
-            let silver = bodyStyle == .digital
-            let metal = silver ? Color(white: 0.68) : Color(red: 0.14, green: 0.22, blue: 0.35)
+            let metal: Color = bodyStyle == .digital ? Color(white: 0.62) : bodyStyle == .midnight ? Color(red: 0.14, green: 0.22, blue: 0.35) : bodyStyle == .analog ? Color(white: 0.20) : Color(red: 0.34, green: 0.23, blue: 0.29)
+            let bezel: CGFloat = 16
             AnyCameraStack(vertical: !landscape) {
                 VStack(spacing: 8) {
                     HStack {
-                        Text(bodyStyle.rawValue).font(.headline.monospaced())
+                        Text(bodyStyle.rawValue).font(.headline.monospaced()).tracking(2)
+                        Circle().fill(recordingActive ? Color.red : bodyStyle.accent).frame(width: 7, height: 7).accessibilityHidden(true)
                         Spacer()
                         Button { showBodies = true } label: { Image(systemName: "camera.aperture").frame(width: 44, height: 44) }
                             .disabled(recordingActive || changing)
@@ -2605,13 +2606,14 @@ struct CameraScreen: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .clipShape(RoundedRectangle(cornerRadius: bezel - 6, style: .continuous))
                     .padding(6)
-                    .background(.black, in: RoundedRectangle(cornerRadius: 15))
+                    .background(.black, in: RoundedRectangle(cornerRadius: bezel, style: .continuous))
+                    .layoutPriority(1)
                     HStack {
                         Text(bodyStyle.title).font(.caption.monospaced())
                         Spacer()
-                        Text(videoMode ? "REC" : "PHOTO").font(.caption.monospaced())
+                        Text(recordingActive ? "REC" : videoMode ? "VIDEO" : "PHOTO").font(.caption.monospaced()).foregroundStyle(recordingActive ? Color.red : Color.white)
                     }
                 }
                 VStack(spacing: 8) {
@@ -2625,17 +2627,20 @@ struct CameraScreen: View {
                     }
                     if showPro { FinneraProPanel(camera: camera, compact: true, close: { showPro = false }) }
                     HStack(spacing: 12) {
-                        Button { showPalette = false; showPro.toggle() } label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }
-                        Button { camera.setZoom(max(camera.minZoom, camera.zoom / 1.25), animated: true) } label: { Image(systemName: "minus.magnifyingglass").frame(width: 44, height: 44) }
-                        Button { camera.setZoom(min(camera.maxZoom, camera.zoom * 1.25), animated: true) } label: { Image(systemName: "plus.magnifyingglass").frame(width: 44, height: 44) }
-                        Button { showPro = false; showPalette.toggle(); showColorFineTune = false } label: { Image(systemName: "camera.filters").frame(width: 44, height: 44) }
-                    }.buttonStyle(.bordered)
+                        Button { withAnimation(motion) { showPalette = false; showColorFineTune = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }
+                            .accessibilityLabel("专业参数").disabled(recordingActive || changing)
+                        Button { camera.setZoom(max(camera.minZoom, camera.zoom / 1.25), animated: true) } label: { Image(systemName: "minus.magnifyingglass").frame(width: 44, height: 44) }.accessibilityLabel("缩小").disabled(camera.zoom <= camera.minZoom || changing)
+                        Button { camera.setZoom(min(camera.maxZoom, camera.zoom * 1.25), animated: true) } label: { Image(systemName: "plus.magnifyingglass").frame(width: 44, height: 44) }.accessibilityLabel("放大").disabled(camera.zoom >= camera.maxZoom || changing)
+                        Button { withAnimation(motion) { showPro = false; showPalette.toggle(); showColorFineTune = false } } label: { Image(systemName: "camera.filters").frame(width: 44, height: 44) }
+                            .accessibilityLabel("摄影风格").disabled(camera.liveEnabled || !camera.dataVideo || changing)
+                    }.buttonStyle(.bordered).buttonBorderShape(.circle)
+                    Text(String(format: "%.1f×", Double(camera.zoom))).font(.caption.monospacedDigit()).accessibilityLabel("当前变焦倍率")
                     modePicker
                     captureDock(vertical: false)
                 }.frame(maxWidth: landscape ? 300 : .infinity)
             }
             .padding(16)
-            .background(LinearGradient(colors: [metal, metal.opacity(0.65), .black], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 30))
+            .background(LinearGradient(colors: [metal, metal.opacity(0.65), .black], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 32, style: .continuous))
             .padding(8)
             .foregroundColor(.white)
         }.background(Color.black.ignoresSafeArea())
