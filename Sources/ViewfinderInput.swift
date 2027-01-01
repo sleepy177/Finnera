@@ -85,3 +85,10 @@ struct CameraTool: ViewModifier {
             .contentShape(Circle())
     }
 }
+
+struct CameraMenuStyle: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 16, *) { content.menuStyle(.button) }
+        else { content }
+    }
+}

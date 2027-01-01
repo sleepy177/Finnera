@@ -186,3 +186,12 @@
 "晨光" = "Dawn";
 "晚霞" = "Sunset";
 "外屏取景" = "Outer display preview";
+"交换双摄画面" = "Swap camera views";
+"正在连接双摄…" = "Connecting cameras…";
+"双摄画面中断" = "Dual capture interrupted";
+"双摄启动失败" = "Could not start dual capture";
+"当前镜头组合不支持同时取景" = "These cameras cannot run together";
+"无法连接前后摄像头" = "Unable to connect both cameras";
+"双摄超出设备负载" = "Dual capture exceeds device capacity";
+"开启双摄预览" = "Enable dual capture";
+"关闭双摄预览" = "Close dual capture";
