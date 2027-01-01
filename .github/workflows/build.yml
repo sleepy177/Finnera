@@ -1,6 +1,11 @@
 name: Device IPA
 on:
   workflow_dispatch:
+    inputs:
+      package:
+        description: Upload the verified device IPA
+        type: boolean
+        default: true
   push:
     branches: [main]
 jobs:
@@ -26,6 +31,12 @@ jobs:
           xcrun swiftc -parse Sources/*.swift
           xcrun swiftc Sources/Framing.swift Sources/Emulsion.swift Sources/MovieRecorder.swift Tests/main.swift -o "$RUNNER_TEMP/framing"
           "$RUNNER_TEMP/framing"
+      - name: Test local archive and board recovery
+        run: |
+          xcrun swiftc Sources/MediaStore.swift Tests/MediaStoreTests.swift -o "$RUNNER_TEMP/media"
+          "$RUNNER_TEMP/media"
+          xcrun swiftc Sources/JournalBoardModel.swift Tests/JournalBoardTests.swift -o "$RUNNER_TEMP/board"
+          "$RUNNER_TEMP/board"
       - run: brew install xcodegen
       - name: Prepare app icon
         run: |
@@ -43,6 +54,7 @@ jobs:
           unzip -t Finnera.ipa
           python3 Tests/check_ipa.py Finnera.ipa
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'workflow_dispatch' || inputs.package
         with:
           name: Finnera-IPA
           path: Finnera.ipa
