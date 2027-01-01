@@ -2138,30 +2138,45 @@ struct CameraScreen: View {
     }
 
     private var zoomDial: some View {
-                    ZStack {
-                        Path { p in
-                            for i in 0...40 {
-                                let a = Double(i) / 40 * Double.pi * 0.8 + Double.pi * 1.1
-                                let center = CGPoint(x: 140, y: 144)
-                                let inner = CGFloat(i % 5 == 0 ? 118 : 125)
-                                p.move(to: CGPoint(x: center.x + cos(a) * inner, y: center.y + sin(a) * inner))
-                                p.addLine(to: CGPoint(x: center.x + cos(a) * 132, y: center.y + sin(a) * 132))
+        GeometryReader { geo in
+            let center = geo.size.width / 2
+            let spacing: CGFloat = 150
+            let lower = max(0.01, camera.minZoom)
+            let upper = max(lower, camera.maxZoom)
+            let current = max(lower, camera.zoom)
+            ZStack(alignment: .topLeading) {
+                Path { p in
+                    for i in 0...240 {
+                        let value = lower * exp(CGFloat(i) * 0.035)
+                        if value <= upper {
+                            let x = center + spacing * log(value / current)
+                            if x >= 0 && x <= geo.size.width {
+                                p.move(to: CGPoint(x: x, y: 28))
+                                p.addLine(to: CGPoint(x: x, y: i % 5 == 0 ? 44 : 37))
                             }
-                        }.stroke(.white.opacity(0.75), lineWidth: 1)
-                        VStack {
-                            Text(String(format: "%.1f×", Double(camera.zoom))).font(.title2.monospacedDigit())
-                            Text("左右滑动变焦").font(.caption)
                         }
-                    }.frame(maxWidth: 280).frame(height: sideControls ? 64 : 100)
-                    .transition(.asymmetric(insertion: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity), removal: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity)))
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                        if dragStart == nil { dragStart = camera.zoom }
-                        camera.setZoom((dragStart ?? 1) * exp(-v.translation.width / 150), animated: false)
-                    }.onEnded { _ in dragStart = nil })
-                    .accessibilityAdjustableAction { direction in
-                        camera.setZoom(camera.zoom * (direction == .increment ? 1.1 : 1 / 1.1), animated: true)
                     }
+                }.stroke(.white.opacity(0.65), lineWidth: 1)
+                ForEach(camera.stops, id: \.self) { mark in
+                    let x = center + spacing * log(max(lower, mark) / current)
+                    if x > 20 && x < geo.size.width - 20 {
+                        Text(String(format: "%.1f×", Double(mark)))
+                            .font(.caption2.monospacedDigit()).position(x: x, y: 56)
+                    }
+                }
+                Rectangle().fill(.yellow).frame(width: 2, height: 20).position(x: center, y: 35)
+                Text(String(format: "%.1f×", Double(current))).font(.headline.monospacedDigit())
+                    .position(x: center, y: 12)
+            }.clipped()
+        }.frame(height: 72)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+            if dragStart == nil { dragStart = camera.zoom }
+            camera.setZoom((dragStart ?? camera.zoom) * exp(-v.translation.width / 150), animated: false)
+        }.onEnded { _ in dragStart = nil })
+        .accessibilityAdjustableAction { direction in
+            camera.setZoom(camera.zoom * (direction == .increment ? 1.1 : 1 / 1.1), animated: true)
+        }
     }
 
     private func leaveDual() {
