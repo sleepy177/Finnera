@@ -192,8 +192,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
                     self.configureZoom(device)
                     self.configurePro(device)
                 }
-                self.session.startRunning()
-                DispatchQueue.main.async { self.ready = true }
+                if !self.session.isRunning { self.session.startRunning() }
+                let running = self.session.isRunning
+                DispatchQueue.main.async { self.ready = running }
             }
         }
     }
@@ -326,8 +327,8 @@ struct CameraScreen: View {
             VStack {
                 HStack {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
-                    Button { withAnimation(motion) { showPro = true } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数")
-                    Button { withAnimation(motion) { showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘")
+                    Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数")
+                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘")
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
                     }
@@ -372,10 +373,45 @@ struct CameraScreen: View {
                         }.buttonStyle(.plain)
                         .foregroundColor(abs(log(camera.zoom / mark)) < 0.06 ? .yellow : .white)
                     }
-                    Button { withAnimation(motion) { showDial.toggle() } } label: {
+                    Button { withAnimation(motion) { showPro = false; showPalette = false; showDial.toggle() } } label: {
                         Image(systemName: "dial.min").frame(width: 44, height: 44)
                     }.buttonStyle(.plain).accessibilityLabel("变焦刻度盘")
                 }.padding(4).modifier(FloatingSurface())
+                if showPro {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack { Text("专业参数").font(.headline); Spacer(); Button { withAnimation(motion) { showPro = false } } label: { Image(systemName: "xmark").frame(width: 44, height: 44) } }
+                            
+                    Section(header: Text("曝光")) {
+                        if camera.maxBias > camera.minBias && !camera.manualExposure {
+                            Text(String(format: "EV %+.1f", camera.exposureBias))
+                            Slider(value: Binding(get: { camera.exposureBias }, set: { camera.applyBias($0) }), in: camera.minBias...camera.maxBias)
+                        }
+                        if camera.manualSupported {
+                            Toggle("手动曝光", isOn: $camera.manualExposure).onChange(of: camera.manualExposure) { _ in camera.applyExposure() }
+                            if camera.manualExposure {
+                                Text("ISO \(Int(camera.iso))")
+                                if camera.maxISO > camera.minISO {
+                                    Slider(value: $camera.iso, in: camera.minISO...camera.maxISO).onChange(of: camera.iso) { _ in camera.applyExposure() }
+                                }
+                                Text(String(format: "快门 %.4f 秒", camera.shutter))
+                                if camera.maxShutter > camera.minShutter && camera.minShutter > 0 {
+                                    Slider(value: Binding(get: { log(max(camera.shutter, camera.minShutter)) }, set: { camera.shutter = exp($0); camera.applyExposure() }), in: log(camera.minShutter)...log(camera.maxShutter))
+                                }
+                            }
+                        }
+                    }
+                    if camera.focusSupported {
+                        Section(header: Text("对焦")) {
+                            Slider(value: Binding(get: { camera.focus }, set: { camera.applyFocus($0) }), in: 0...1)
+                            Button("恢复自动对焦") { camera.autoFocus() }
+                        }
+                    }
+                
+                        }.padding(12)
+                    }.frame(maxWidth: 320, maxHeight: 220).modifier(SoftCameraEdges()).modifier(PaletteSurface())
+                    .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
+                }
                 if showPalette {
                     VStack(spacing: 8) {
                         HStack {
@@ -448,37 +484,7 @@ struct CameraScreen: View {
                     }
                 }.padding(16).frame(maxWidth: 560)
             }.modifier(SoftCameraEdges())
-        }.sheet(isPresented: $showPro) {
-            NavigationView {
-                Form {
-                    Section(header: Text("曝光")) {
-                        if camera.maxBias > camera.minBias && !camera.manualExposure {
-                            Text(String(format: "EV %+.1f", camera.exposureBias))
-                            Slider(value: Binding(get: { camera.exposureBias }, set: { camera.applyBias($0) }), in: camera.minBias...camera.maxBias)
-                        }
-                        if camera.manualSupported {
-                            Toggle("手动曝光", isOn: $camera.manualExposure).onChange(of: camera.manualExposure) { _ in camera.applyExposure() }
-                            if camera.manualExposure {
-                                Text("ISO \(Int(camera.iso))")
-                                if camera.maxISO > camera.minISO {
-                                    Slider(value: $camera.iso, in: camera.minISO...camera.maxISO).onChange(of: camera.iso) { _ in camera.applyExposure() }
-                                }
-                                Text(String(format: "快门 %.4f 秒", camera.shutter))
-                                if camera.maxShutter > camera.minShutter && camera.minShutter > 0 {
-                                    Slider(value: Binding(get: { log(max(camera.shutter, camera.minShutter)) }, set: { camera.shutter = exp($0); camera.applyExposure() }), in: log(camera.minShutter)...log(camera.maxShutter))
-                                }
-                            }
-                        }
-                    }
-                    if camera.focusSupported {
-                        Section(header: Text("对焦")) {
-                            Slider(value: Binding(get: { camera.focus }, set: { camera.applyFocus($0) }), in: 0...1)
-                            Button("恢复自动对焦") { camera.autoFocus() }
-                        }
-                    }
-                }.modifier(SoftCameraEdges()).navigationTitle("专业参数").toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { showPro = false } } }
-            }.navigationViewStyle(.stack)
-        }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true }) {
+        }.fullScreenCover(isPresented: $showTutorial, onDismiss: { tutorialDone = true; camera.start() }) {
             VStack(spacing: 24) {
                 HStack { Spacer(); Button("跳过") { tutorialDone = true; showTutorial = false }.modifier(CameraButton()) }
                 TabView(selection: $tutorialPage) {
@@ -495,7 +501,7 @@ struct CameraScreen: View {
                     else { withAnimation(motion) { tutorialPage += 1 } }
                 }.modifier(CameraButton())
             }.padding(24).preferredColorScheme(.dark)
-        }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { camera.start(); if !tutorialDone { showTutorial = true } }.onDisappear { camera.stop() }
+        }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { camera.stop() }
     }
 }
 struct CameraButton: ViewModifier {
