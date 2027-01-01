@@ -1,3 +1,4 @@
+import AVKit
 import SwiftUI
 import AVFoundation
 import Photos
@@ -244,7 +245,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
         queue.async {
             defer { DispatchQueue.main.async { self.switching = false } }
             guard let old = self.input,
-                  let d = (next == .back ? [AVCaptureDevice.DeviceType.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera] : [.builtInWideAngleCamera]).compactMap({ AVCaptureDevice.default($0, for: .video, position: next) }).first,
+                  let d = AVCaptureDevice.DiscoverySession(deviceTypes: next == .back ? [.builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera] : [.builtInWideAngleCamera, .builtInUltraWideCamera], mediaType: .video, position: next).devices.first,
                   let new = try? AVCaptureDeviceInput(device: d) else { return }
             self.session.beginConfiguration()
             self.session.removeInput(old)
@@ -298,6 +299,7 @@ struct CameraPreview: UIViewRepresentable {
     final class Coordinator: NSObject {
         var action: (CGPoint) -> Void
         var rotation: AnyObject?
+        var direction: AnyObject?
         var observations: [NSKeyValueObservation] = []
         weak var monitoredDevice: AVCaptureDevice?
         init(_ action: @escaping (CGPoint) -> Void) { self.action = action }
@@ -309,6 +311,17 @@ struct CameraPreview: UIViewRepresentable {
     func makeUIView(context: Context) -> PreviewView {
         let view = PreviewView()
         view.preview.session = session
+        if #available(iOS 27.1, *) {
+            context.coordinator.direction = AVCaptureDeviceDirectionCoordinator(
+                view: view,
+                deviceTypes: [.builtInOuterUltraWideCamera, .builtInInnerUltraWideCamera, .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera],
+                changeHandler: { [weak view] map in
+                    // Keep the system-managed virtual front camera as the default.
+                    // Direction maps are delivered on the main actor.
+                    view?.setNeedsLayout()
+                }
+            )
+        }
         view.preview.videoGravity = .resizeAspectFill
         view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:))))
         return view
