@@ -284,6 +284,8 @@ struct CameraScreen: View {
     @State private var showTutorial = false
     @State private var tutorialPage = 0
     @State private var showPro = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var motion: Animation { reduceMotion ? .easeInOut(duration: 0.15) : .spring(response: 0.42, dampingFraction: 0.86) }
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -307,7 +309,7 @@ struct CameraScreen: View {
                             Text(bodyStyle == .analog ? "135  •  FILM" : bodyStyle == .digital ? "CCD  •  AUTO" : "SOFT  •  PORTRAIT").font(.caption2.monospaced())
                         }.padding(12).frame(width: width, height: height)
                     }.foregroundColor(bodyStyle.accent)
-                }.allowsHitTesting(false)
+                }.allowsHitTesting(false).transition(.opacity)
             }
             if grid {
                 GeometryReader { geo in
@@ -319,13 +321,13 @@ struct CameraScreen: View {
                             p.move(to: CGPoint(x: 0, y: y)); p.addLine(to: CGPoint(x: geo.size.width, y: y))
                         }
                     }.stroke(.white.opacity(0.35), lineWidth: 0.5)
-                }.allowsHitTesting(false)
+                }.allowsHitTesting(false).transition(.opacity)
             }
             VStack {
                 HStack {
-                    Button { showBodies = true } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
-                    Button { showPro = true } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数")
-                    Button { withAnimation(.spring()) { showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘")
+                    Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
+                    Button { withAnimation(motion) { showPro = true } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数")
+                    Button { withAnimation(motion) { showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘")
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
                     }
@@ -353,6 +355,7 @@ struct CameraScreen: View {
                             Text("左右滑动变焦").font(.caption)
                         }
                     }.frame(width: 280, height: 100)
+                    .transition(.asymmetric(insertion: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity), removal: .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity)))
                     .contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 0).onChanged { v in
                         if dragStart == nil { dragStart = camera.zoom }
@@ -369,7 +372,7 @@ struct CameraScreen: View {
                         }.buttonStyle(.plain)
                         .foregroundColor(abs(log(camera.zoom / mark)) < 0.06 ? .yellow : .white)
                     }
-                    Button { withAnimation(.spring()) { showDial.toggle() } } label: {
+                    Button { withAnimation(motion) { showDial.toggle() } } label: {
                         Image(systemName: "dial.min").frame(width: 44, height: 44)
                     }.buttonStyle(.plain).accessibilityLabel("变焦刻度盘")
                 }.padding(4).modifier(FloatingSurface())
@@ -402,23 +405,24 @@ struct CameraScreen: View {
                             })
                         }.frame(height: 110)
                         Slider(value: $strength, in: 0...1).accessibilityLabel("风格强度")
-                    }.padding(12).frame(maxWidth: 300).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28))
+                    }.padding(12).frame(maxWidth: 300).modifier(PaletteSurface())
+                    .transition(.scale(scale: 0.94, anchor: .bottom).combined(with: .opacity))
                 }
                 ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 12) {
                     ForEach(Look.allCases, id: \.self) { item in
-                        Button { look = item } label: {
+                        Button { withAnimation(motion) { look = item } } label: {
                             Text(item.rawValue).font(.subheadline.weight(look == item ? .bold : .regular))
                         }.modifier(CameraButton())
                     }
                 }.padding(4) }
                 HStack {
                     if let data = showOriginal ? camera.original : camera.photo, let image = UIImage(data: data) {
-                        Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { showOriginal.toggle() }.accessibilityLabel("切换原图对比")
+                        Image(uiImage: image).resizable().scaledToFill().frame(width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 12)).onTapGesture { withAnimation(motion) { showOriginal.toggle() } }.accessibilityLabel("切换原图对比")
                     } else { Color.clear.frame(width: 44, height: 44) }
                     Spacer()
                     Button { camera.capture(look, strength: strength, tone: tone, chroma: chroma) } label: {
                         Circle().fill(bodyStyle.accent).frame(width: 62, height: 62).padding(5).overlay(Circle().strokeBorder(.white, lineWidth: 2))
-                    }.buttonStyle(.plain).disabled(!camera.ready || camera.busy).accessibilityLabel("拍照")
+                    }.buttonStyle(ShutterMotion()).disabled(!camera.ready || camera.busy).accessibilityLabel("拍照")
                     Spacer()
                     Color.clear.frame(width: 44, height: 44)
                 }.padding(12).modifier(FloatingSurface())
@@ -431,7 +435,7 @@ struct CameraScreen: View {
                     Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
                         Button {
-                            withAnimation(.spring()) { bodyStyle = item; look = item.look }
+                            withAnimation(motion) { bodyStyle = item; look = item.look }
                             showBodies = false
                         } label: {
                             HStack(spacing: 16) {
@@ -488,10 +492,10 @@ struct CameraScreen: View {
                 }.tabViewStyle(.page)
                 Button(tutorialPage == 3 ? "开始拍摄" : "下一步") {
                     if tutorialPage == 3 { tutorialDone = true; showTutorial = false }
-                    else { withAnimation { tutorialPage += 1 } }
+                    else { withAnimation(motion) { tutorialPage += 1 } }
                 }.modifier(CameraButton())
             }.padding(24).preferredColorScheme(.dark)
-        }.preferredColorScheme(.dark).onAppear { camera.start(); if !tutorialDone { showTutorial = true } }.onDisappear { camera.stop() }
+        }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { camera.start(); if !tutorialDone { showTutorial = true } }.onDisappear { camera.stop() }
     }
 }
 struct CameraButton: ViewModifier {
@@ -514,5 +518,21 @@ struct SoftCameraEdges: ViewModifier {
     @ViewBuilder func body(content: Content) -> some View {
         if #available(iOS 26.0, *) { content.scrollEdgeEffectStyle(.soft, for: [.top, .bottom]) }
         else { content }
+    }
+}
+
+struct PaletteSurface: ViewModifier {
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) { content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 28)) }
+        else { content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: 28)) }
+    }
+}
+struct ShutterMotion: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.91 : 1)
+            .opacity(configuration.isPressed ? 0.78 : 1)
+            .animation(reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.24, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }
