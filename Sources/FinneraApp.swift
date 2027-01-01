@@ -450,13 +450,26 @@ struct CameraScreen: View {
         let bounds = CGRect(origin: .zero, size: geometry.size)
         if #available(iOS 27.1, *) {
             var region = bounds
-            for division in geometry.reservedRegions(kind: .division, options: [], layoutDirectionBehavior: .fixed) {
+            for division in geometry.reservedRegions(kind: .division) {
                 let f = division.frame.intersection(region)
                 guard !f.isNull, !f.isEmpty else { continue }
                 if f.height >= f.width {
                     region = CGRect(x: f.maxX, y: region.minY, width: max(0, region.maxX - f.maxX), height: region.height)
                 } else {
                     region = CGRect(x: region.minX, y: f.maxY, width: region.width, height: max(0, region.maxY - f.maxY))
+                }
+            }
+            for occlusion in geometry.reservedRegions(kind: .occlusion, options: .includeInactive) {
+                let f = occlusion.frame.insetBy(dx: -8, dy: -8).intersection(region)
+                guard !f.isNull, !f.isEmpty else { continue }
+                let candidates = [
+                    CGRect(x: region.minX, y: region.minY, width: region.width, height: max(0, f.minY - region.minY)),
+                    CGRect(x: region.minX, y: f.maxY, width: region.width, height: max(0, region.maxY - f.maxY)),
+                    CGRect(x: region.minX, y: region.minY, width: max(0, f.minX - region.minX), height: region.height),
+                    CGRect(x: f.maxX, y: region.minY, width: max(0, region.maxX - f.maxX), height: region.height)
+                ]
+                if let best = candidates.filter({ $0.width >= 88 && $0.height >= 88 }).max(by: { $0.width * $0.height < $1.width * $1.height }) {
+                    region = best
                 }
             }
             return region
