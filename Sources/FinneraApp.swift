@@ -5,6 +5,7 @@ import Photos
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import UIKit
+import CoreMotion
 
 @main struct FinneraApp: App {
     var body: some Scene { WindowGroup { CameraScreen() } }
@@ -638,8 +639,27 @@ struct DualPreview: UIViewRepresentable {
     func updateUIView(_ uiView: DualPreviewView, context: Context) {}
     static func dismantleUIView(_ uiView: DualPreviewView, coordinator: ()) { uiView.stop() }
 }
+final class CameraLevel: ObservableObject {
+    private let motion = CMMotionManager()
+    @Published private(set) var angle: Double = 0
+    @Published private(set) var available = false
+    func start() {
+        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
+        available = true; motion.deviceMotionUpdateInterval = 1.0 / 20
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let self = self, let gravity = data?.gravity else { return }
+            let raw = atan2(gravity.x, -gravity.y) * 180 / .pi
+            guard raw.isFinite, hypot(gravity.x, gravity.y) > 0.15 else { self.available = false; return }
+            self.available = true; self.angle = raw - (raw / 90).rounded() * 90
+        }
+    }
+    func stop() { motion.stopDeviceMotionUpdates(); available = false }
+    deinit { motion.stopDeviceMotionUpdates() }
+}
 struct CameraScreen: View {
     @StateObject private var camera = Camera()
+    @StateObject private var level = CameraLevel()
+    @AppStorage("finnera.level.enabled") private var showLevel = false
     @State private var look = Look.natural
     @State private var pinchStart: CGFloat?
     @State private var dragStart: CGFloat?
@@ -776,6 +796,12 @@ struct CameraScreen: View {
                 }; Spacer() }.padding(.top, 64).allowsHitTesting(false)
             }
             if countdown > 0 { Text("\(countdown)").font(.system(size: 84, weight: .semibold, design: .rounded)).foregroundColor(.white).shadow(radius: 8).allowsHitTesting(false) }
+            if showLevel && level.available && !dual {
+                ZStack {
+                    Capsule().fill(.white.opacity(0.6)).frame(width: 92, height: 2)
+                    Capsule().fill(abs(level.angle) < 1.5 ? Color.green : Color.white).frame(width: 58, height: 3).rotationEffect(.degrees(level.angle))
+                }.allowsHitTesting(false).accessibilityLabel("水平仪")
+            }
             if grid {
                 GeometryReader { geo in
                     Path { p in
@@ -989,6 +1015,7 @@ struct CameraScreen: View {
                 VStack(spacing: 12) {
                     Text("相机收藏").font(.title2.bold()).padding()
                     Toggle("构图网格", isOn: $grid)
+                    Toggle("水平仪", isOn: $showLevel)
                     Toggle("实时亮度直方图", isOn: $showHistogram).onChange(of: showHistogram) { camera.setHistogramEnabled($0) }
                     Button("重新查看新手教程") { showBodies = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { tutorialPage = 0; showTutorial = true } }
                     ForEach(CameraBody.allCases, id: \.self) { item in
@@ -1023,9 +1050,9 @@ struct CameraScreen: View {
                     else { withAnimation(motion) { tutorialPage += 1 } }
                 }.modifier(CameraButton())
             }.padding(24).preferredColorScheme(.dark)
-        }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
-            if phase == .background { cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
-            else if phase == .active && tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() }
+        }.onChange(of: showLevel) { enabled in if enabled && scenePhase == .active { level.start() } else { level.stop() } }.onChange(of: camera.recording) { active in recordingStarted = active ? Date() : nil }.onChange(of: look) { _ in refreshLiveLook() }.onChange(of: strength) { _ in refreshLiveLook() }.onChange(of: tone) { _ in refreshLiveLook() }.onChange(of: chroma) { _ in refreshLiveLook() }.animation(motion, value: bodyStyle).animation(motion, value: grid).preferredColorScheme(.dark).onAppear { if showLevel { level.start() }; if !tutorialDone { showTutorial = true } else { camera.start() } }.onDisappear { level.stop(); cancelCountdown(); camera.stop() }.onChange(of: scenePhase) { phase in
+            if phase == .background { level.stop(); cancelCountdown(); camera.stop(); dual = false; dualChanging = false }
+            else if phase == .active { if showLevel { level.start() }; if tutorialDone && !showTutorial && !dual && !dualChanging { camera.start() } }
         }
     }
 }
