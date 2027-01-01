@@ -2927,15 +2927,20 @@ private struct FinneraColorFineTune: View {
                         ZStack {
                             RoundedRectangle(cornerRadius: 12).fill(
                                 LinearGradient(colors: [Color(red: 0.88, green: 0.79, blue: 0.67), Color(white: 0.48), Color(red: 0.16, green: 0.19, blue: 0.25)], startPoint: .topTrailing, endPoint: .bottomLeading))
-                            Path { p in
-                                for row in 1..<12 {
-                                    for col in 1..<12 {
-                                        let x = w * CGFloat(col) / 12
-                                        let y = h * CGFloat(row) / 12
-                                        p.addEllipse(in: CGRect(x: x - 0.7, y: y - 0.7, width: 1.4, height: 1.4))
+                            // Distance-responsive grid adapted from XYSlider by Andrew Janson (MIT).
+                            Canvas { context, size in
+                                let point = CGPoint(x: 8 + (size.width - 16) * CGFloat((chroma + 1) / 2), y: 8 + (size.height - 16) * CGFloat((1 - tone) / 2))
+                                for row in 0...10 {
+                                    for col in 0...10 {
+                                        let pos = CGPoint(x: 8 + (size.width - 16) * CGFloat(col) / 10, y: 8 + (size.height - 16) * CGFloat(row) / 10)
+                                        let distance = hypot(pos.x - point.x, pos.y - point.y)
+                                        let scale = max(1, 2 - distance / 50)
+                                        let opacity = row == 5 || col == 5 ? 0.75 : Double(max(0.2, 1 - distance / 100)) * 0.65
+                                        let radius = 0.65 * scale
+                                        context.fill(Path(ellipseIn: CGRect(x: pos.x - radius, y: pos.y - radius, width: radius * 2, height: radius * 2)), with: .color(.white.opacity(opacity)))
                                     }
                                 }
-                            }.fill(.white.opacity(0.48))
+                            }
                             Circle().fill(.white).frame(width: 11, height: 11)
                                 .overlay(Circle().strokeBorder(.black.opacity(0.35), lineWidth: 1))
                                 .position(x: 8 + (w - 16) * CGFloat((chroma + 1) / 2), y: 8 + (h - 16) * CGFloat((1 - tone) / 2))
@@ -3079,3 +3084,28 @@ private struct FinneraRecordingBadge: View {
         }.padding(.top, 64).allowsHitTesting(false)
     }
 }
+
+/* Third-party notice: https://github.com/lushm0nstera/XYSlider
+MIT License
+
+Copyright (c) 2025 Andrew Janson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+*/
