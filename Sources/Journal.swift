@@ -625,6 +625,9 @@ private struct FreeJournalItem: Codable, Identifiable, Equatable {
     var height: CGFloat = 180
     var angle: Double = 0
     var locked = false
+    var opacity: Double? = nil
+    var group: UUID? = nil
+    var crop: CGFloat? = nil
 }
 struct FreeJournalBoard: View {
     var recent: UIImage?
@@ -645,6 +648,12 @@ struct FreeJournalBoard: View {
     @State private var dragStart: [FreeJournalItem]?
     @State private var boardID = UUID()
     @State private var history = false
+    @State private var draftSearch = ""
+    @State private var boardName = "未命名手帐"
+    @State private var renameBoard = false
+    @State private var names: [URL: String] = [:]
+    @State private var pendingDelete: URL?
+    @State private var confirmDelete = false
     @State private var drafts: [URL] = []
     @State private var drawingMode = false
     @State private var inkCanvas = PKCanvasView()
@@ -688,7 +697,7 @@ struct FreeJournalBoard: View {
                     HStack {
                         Button { save(); dismiss() } label: { Image(systemName: "chevron.left") }.accessibilityLabel("返回")
                         Spacer()
-                        Button("历史手帐") { refreshDrafts(); history = true }.font(.headline)
+                        Button(boardName) { refreshDrafts(); history = true }.font(.headline)
                         Spacer()
                         Button { save() } label: { Image(systemName: "checkmark") }.accessibilityLabel("保存")
                     }.padding().modifier(PaletteSurface())
@@ -699,6 +708,14 @@ struct FreeJournalBoard: View {
                                 Button("缩小") { mutate(id) { $0.width = max(24, $0.width / 1.15); $0.height = max(24, $0.height / 1.15) } }.disabled(item.locked)
                                 Button("放大") { mutate(id) { $0.width = min(8000, $0.width * 1.15); $0.height = min(8000, $0.height * 1.15) } }.disabled(item.locked)
                                 Button("旋转") { mutate(id) { $0.angle += 15 } }.disabled(item.locked)
+                                Menu("透明度") {
+                                    ForEach([25, 50, 75, 100], id: \.self) { n in Button("\(n)%") { mutate(id) { $0.opacity = Double(n) / 100 } } }
+                                }.disabled(item.locked)
+                                if item.photo != nil {
+                                    Menu("裁剪") {
+                                        ForEach([100, 85, 70, 50], id: \.self) { n in Button("\(n)%") { mutate(id) { $0.crop = CGFloat(n) / 100 } } }
+                                    }.disabled(item.locked)
+                                }
                                 Button(item.locked ? "解锁" : "锁定") { mutate(id) { $0.locked.toggle() } }
                                 Button("置顶") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { items.append(items.remove(at: i)) } }
                                 Button("置底") { checkpoint(); if let i = items.firstIndex(where: { $0.id == id }) { let value = items.remove(at: i); items.insert(value, at: 0) } }
@@ -743,17 +760,22 @@ struct FreeJournalBoard: View {
         .sheet(isPresented: $history) {
             NavigationStack {
                 List {
-                    Button("新建空白手帐") { save(); boardID = UUID(); items = []; inkData = Data(); inkCanvas.drawing = PKDrawing(); pan = .zero; zoom = 1; undo = []; redo = []; selected = nil; history = false }
-                    ForEach(drafts, id: \.self) { url in
+                    Button("新建空白手帐") { save(); boardID = UUID(); boardName = "未命名手帐"; items = []; inkData = Data(); inkCanvas.drawing = PKDrawing(); pan = .zero; zoom = 1; undo = []; redo = []; selected = nil; history = false }
+                    Button("重命名当前手帐") { history = false; renameBoard = true }
+                    ForEach(drafts.filter { draftSearch.isEmpty || (names[$0] ?? "未命名手帐").localizedCaseInsensitiveContains(draftSearch) }, id: \.self) { url in
                         Button { restore(url) } label: {
                             VStack(alignment: .leading) {
-                                Text(url.deletingPathExtension().lastPathComponent.prefix(8))
+                                Text(names[url] ?? "未命名手帐")
                                 Text(url.resourceValuesSafeDate, style: .date).font(.caption).foregroundStyle(.secondary)
                             }
-                        }
+                        }.swipeActions { Button("删除", role: .destructive) { pendingDelete = url; confirmDelete = true } }
                     }
-                }.navigationTitle("历史手帐").toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { history = false } } }
+                }.searchable(text: $draftSearch).confirmationDialog("删除此手帐？", isPresented: $confirmDelete, titleVisibility: .visible) { Button("删除", role: .destructive) { if let url = pendingDelete { deleteDraft(url) }; pendingDelete = nil } }.navigationTitle("历史手帐").toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { history = false } } }
             }
+        }
+        .alert("重命名手帐", isPresented: $renameBoard) {
+            TextField("名称", text: $boardName)
+            Button("保存") { save() }
         }
         .onChange(of: items) { _ in save() }
         .onChange(of: inkData) { _ in save() }
@@ -764,11 +786,11 @@ struct FreeJournalBoard: View {
     private func object(_ item: FreeJournalItem) -> some View {
         ZStack {
             if let data = item.photo, let image = UIImage(data: data) {
-                Image(uiImage: image).resizable().scaledToFit()
+                Image(uiImage: image).resizable().scaledToFit().scaleEffect(1 / max(0.5, item.crop ?? 1))
             } else {
                 Text(item.text).font(.system(size: 22 * scale)).multilineTextAlignment(.center)
             }
-        }.frame(width: item.width * scale, height: item.height * scale)
+        }.frame(width: item.width * scale, height: item.height * scale).clipped().opacity(item.opacity ?? 1)
             .contentShape(Rectangle())
             .overlay { if selected == item.id { Rectangle().stroke(Color.blue, lineWidth: 2) } }
             .rotationEffect(.degrees(item.angle))
@@ -777,8 +799,11 @@ struct FreeJournalBoard: View {
                 guard !item.locked, let index = items.firstIndex(where: { $0.id == item.id }) else { return }
                 if dragStart == nil { dragStart = items; selected = item.id }
                 guard let initial = dragStart?.first(where: { $0.id == item.id }) else { return }
-                items[index].x = initial.x + value.translation.width / scale
-                items[index].y = initial.y + value.translation.height / scale
+                let x = initial.x + value.translation.width / scale
+                let y = initial.y + value.translation.height / scale
+                let gx = (x / 24).rounded() * 24, gy = (y / 24).rounded() * 24
+                items[index].x = abs(x - gx) * scale < 6 ? gx : x
+                items[index].y = abs(y - gy) * scale < 6 ? gy : y
             }.onEnded { _ in
                 if let before = dragStart { undo.append(before); redo.removeAll(); dragStart = nil; save() }
             })
@@ -797,8 +822,19 @@ struct FreeJournalBoard: View {
             items.append(item); selected = item.id
         }
     }
+    private func deleteDraft(_ url: URL) {
+        do {
+            try FileManager.default.removeItem(at: url)
+            if url.deletingPathExtension().lastPathComponent == boardID.uuidString { boardID = UUID(); boardName = "未命名手帐"; items = []; inkData = Data(); inkCanvas.drawing = PKDrawing(); undo = []; redo = []; selected = nil }
+            refreshDrafts()
+        } catch { status = error.localizedDescription }
+    }
     private func refreshDrafts() {
         drafts = ((try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles])) ?? []).filter { $0.pathExtension == "json" }.sorted { $0.resourceValuesSafeDate > $1.resourceValuesSafeDate }
+        names = Dictionary(uniqueKeysWithValues: drafts.map { url in
+            let name = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(FreeJournalRecord.self, from: $0) }?.name ?? "未命名手帐"
+            return (url, name)
+        })
     }
     private func restore(_ url: URL) {
         do {
@@ -809,7 +845,7 @@ struct FreeJournalBoard: View {
             let drawing = record.ink.isEmpty ? PKDrawing() : try PKDrawing(data: record.ink)
             guard let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent) else { return }
             save()
-            boardID = id; items = record.items; inkData = record.ink; inkCanvas.drawing = drawing
+            boardID = id; boardName = record.name ?? "未命名手帐"; items = record.items; inkData = record.ink; inkCanvas.drawing = drawing
             pan = record.pan; zoom = min(8, max(0.1, record.zoom)); undo = []; redo = []; selected = nil; history = false
         } catch { status = "恢复失败：" + error.localizedDescription; history = false }
     }
@@ -819,7 +855,7 @@ struct FreeJournalBoard: View {
         guard !items.isEmpty || !inkData.isEmpty || FileManager.default.fileExists(atPath: destination.path) else { return }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let record = FreeJournalRecord(items: items, ink: inkData, pan: pan, zoom: zoom)
+            let record = FreeJournalRecord(items: items, ink: inkData, pan: pan, zoom: zoom, name: boardName)
             try JSONEncoder().encode(record).write(to: destination, options: .atomic)
         } catch { status = error.localizedDescription }
     }
@@ -829,6 +865,7 @@ private struct FreeJournalRecord: Codable {
     var ink: Data
     var pan: CGSize
     var zoom: CGFloat
+    var name: String? = nil
 }
 private struct FreeJournalInk: UIViewRepresentable {
     let canvas: PKCanvasView
