@@ -57,7 +57,11 @@ struct ViewfinderInput: UIViewRepresentable {
         @objc private func zoom(_ gesture: UIPinchGestureRecognizer) {
             guard let camera else { return }
             if gesture.state == .began { initialZoom = camera.zoom }
-            if gesture.state == .changed { camera.setZoom(initialZoom * gesture.scale, animated: false) }
+            if gesture.state == .changed {
+                let scale = max(0.01, gesture.scale)
+                let target = initialZoom * exp(log(scale) * 0.82)
+                camera.setZoom(target, animated: false)
+            }
         }
         @objc private func pan(_ gesture: UIPanGestureRecognizer) {
             guard let camera else { return }
