@@ -49,7 +49,8 @@ enum Look: String, CaseIterable, Codable {
         guard a > 0 else { return raw }
         let t = tone.isFinite ? min(max(tone, -1), 1) : 0
         let c = chroma.isFinite ? min(max(chroma, -1), 1) : 0
-        let target = fullLook(raw, strength: 1, tone: t, chroma: c, preview: preview)
+        let graded = fullLook(raw, strength: 1, tone: t, chroma: c, preview: preview)
+        let target = IndependentColorResponse.apply(graded, look: self)
         guard a < 1 else { return target }
         let mask = CIImage(color: CIColor(red: CGFloat(a), green: CGFloat(a), blue: CGFloat(a), alpha: 1)).cropped(to: raw.extent)
         return target.applyingFilter("CIBlendWithMask", parameters: [
@@ -215,6 +216,79 @@ enum Look: String, CaseIterable, Codable {
             }
         }
         return result.cropped(to: extent)
+    }
+}
+
+// Authored style simulations, not measured film or sensor calibration.
+// Per-look channel response: y = x + k*x*(1-x), with fixed black/white endpoints.
+// Monochrome and neutral looks intentionally retain equal channel response.
+private enum IndependentColorResponse {
+    private static let profiles: [(CGFloat, CGFloat, CGFloat)] = [
+        (0.000, 0.000, 0.000),
+        (0.040, -0.020, -0.080),
+        (-0.050, 0.030, 0.080),
+        (-0.080, 0.000, 0.100),
+        (0.100, 0.020, -0.090),
+        (0.000, 0.000, 0.000),
+        (0.025, 0.015, -0.015),
+        (-0.080, 0.020, 0.060),
+        (0.090, -0.040, -0.030),
+        (0.040, 0.015, -0.035),
+        (-0.030, 0.040, 0.070),
+        (0.060, -0.030, -0.060),
+        (0.140, 0.040, -0.120),
+        (0.190, 0.080, -0.160),
+        (0.050, -0.020, 0.025),
+        (0.110, -0.070, 0.040),
+        (0.025, 0.060, -0.045),
+        (-0.040, -0.070, 0.130),
+        (-0.120, 0.080, 0.160),
+        (0.000, 0.000, 0.000),
+        (0.000, 0.000, 0.000),
+        (0.140, -0.120, 0.090),
+        (-0.120, -0.025, 0.180),
+        (0.120, -0.100, 0.090),
+        (0.025, 0.015, 0.040),
+        (-0.100, 0.120, 0.080),
+        (0.160, 0.055, -0.170),
+        (0.015, -0.035, 0.025),
+        (-0.070, 0.060, 0.130),
+        (0.090, -0.045, -0.080),
+        (0.085, 0.045, -0.040),
+        (0.035, 0.025, 0.060),
+        (0.150, 0.055, -0.090),
+        (-0.035, 0.015, 0.105),
+        (0.055, 0.035, 0.025),
+        (0.015, 0.005, -0.010),
+        (-0.130, 0.035, 0.190),
+        (0.130, -0.060, 0.150),
+        (-0.080, -0.035, 0.055),
+        (0.055, 0.015, -0.045),
+        (-0.100, -0.045, 0.170),
+        (0.000, 0.000, 0.000),
+        (0.130, 0.055, -0.110),
+        (0.090, -0.065, 0.130),
+        (-0.080, 0.170, -0.040),
+        (-0.090, 0.080, 0.160),
+        (-0.035, 0.035, 0.100),
+        (0.180, 0.060, -0.140),
+        (0.100, 0.045, 0.015),
+        (0.200, -0.045, -0.120)
+    ]
+    static func apply(_ image: CIImage, look: Look) -> CIImage {
+        let i = look.stockIndex
+        guard profiles.indices.contains(i) else { return image }
+        let p = profiles[i]
+        guard p.0 != 0 || p.1 != 0 || p.2 != 0 else { return image }
+        func coefficients(_ k: CGFloat) -> CIVector {
+            CIVector(x: 0, y: 1 + k, z: -k, w: 0)
+        }
+        // Extended-range behavior requires separate HDR output validation.
+        return image.applyingFilter("CIColorPolynomial", parameters: [
+            "inputRedCoefficients": coefficients(p.0),
+            "inputGreenCoefficients": coefficients(p.1),
+            "inputBlueCoefficients": coefficients(p.2)
+        ]).cropped(to: image.extent)
     }
 }
 
