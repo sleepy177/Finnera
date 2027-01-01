@@ -25,3 +25,5 @@ Support iPhone Duo inner/outer displays and resizing, side controls for compact 
 
 ## Updated feature scope
 RAW and ProRAW explicitly deferred by user. Continue other camera features. Commits e59bb77b031b42992edef3302fc26c7a1d072f50 and 320dc15ea4a1fbd7ab8475dacd87272b56f89642 add native unfiltered movie recording, audio authorization, explicit video saving and microphone usage description. Verify movie output coexistence with photo and video-data outputs on hardware, recording interruption, persistent video drafts, mode controls and actual audio. Filtered video, dual capture, quality settings, HDR, night mode, burst, peaking, level and beauty remain pending. No successful device build evidence.
+
+- Commits 4897a144e8ba7cbbe3760148c9a6aafa2b6222c6 and f24cede2aa7150f4a471abd0ef196205584e0823: hardware-gated 720p/1080p/4K session presets, auto stabilization, recording timer, motion-based level at 20Hz with lifecycle stop. Source-only. Verify actual video dimensions, session preset compatibility, stabilization, recording lifecycle, and level orientation. Filtered video and dual recording remain pending; RAW deferred. No successful build or IPA.
