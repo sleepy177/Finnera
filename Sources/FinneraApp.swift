@@ -325,6 +325,10 @@ final class DualPreviewView: UIView {
     private let rear = AVCaptureVideoPreviewLayer()
     private let front = AVCaptureVideoPreviewLayer()
     private let status = UILabel()
+    private var dragOrigin = CGPoint.zero
+    private var configured = false
+    private var swapped = false
+    var onFailure: (() -> Void)?
     private var offset = CGPoint.zero
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -334,22 +338,32 @@ final class DualPreviewView: UIView {
         status.textColor = .white; status.textAlignment = .center; status.numberOfLines = 0
         addSubview(status)
         addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan(_:))))
+        let tap = UITapGestureRecognizer(target: self, action: #selector(swap(_:))); tap.numberOfTapsRequired = 2; addGestureRecognizer(tap)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:)") }
     override func layoutSubviews() {
         super.layoutSubviews()
-        rear.frame = bounds
+        let main = swapped ? front : rear, inset = swapped ? rear : front
+        main.frame = bounds; main.cornerRadius = 0
+        inset.cornerRadius = 16; inset.masksToBounds = true
+        layer.insertSublayer(inset, above: main)
         let w = min(bounds.width * 0.32, 160), h = w * 1.33
-        front.frame = CGRect(x: min(max(12, bounds.width-w-16+offset.x), max(12,bounds.width-w-12)), y: min(max(12, 100+offset.y), max(12,bounds.height-h-12)), width: w, height: h)
+        inset.frame = CGRect(x: min(max(12, bounds.width-w-16+offset.x), max(12,bounds.width-w-12)), y: min(max(12, 100+offset.y), max(12,bounds.height-h-12)), width: w, height: h)
+        offset = CGPoint(x: inset.frame.minX - (bounds.width-w-16), y: inset.frame.minY - 100)
         status.frame = bounds.insetBy(dx: 24, dy: 24)
     }
     @objc private func pan(_ g: UIPanGestureRecognizer) {
-        if g.state == .began && !front.frame.contains(g.location(in: self)) { g.isEnabled = false; g.isEnabled = true; return }
+        if g.state == .began && !(swapped ? rear : front).frame.contains(g.location(in: self)) { g.isEnabled = false; g.isEnabled = true; return }
         let delta = g.translation(in: self); offset.x += delta.x; offset.y += delta.y
         g.setTranslation(.zero, in: self); setNeedsLayout()
     }
+    @objc private func swap(_ g: UITapGestureRecognizer) {
+        guard (swapped ? rear : front).frame.contains(g.location(in: self)) else { return }
+        swapped.toggle(); setNeedsLayout()
+    }
     func start() {
         work.async {
+            guard !self.configured else { return }; self.configured = true
             guard AVCaptureMultiCamSession.isMultiCamSupported else { self.fail(); return }
             self.session.beginConfiguration()
             var valid = true
@@ -362,16 +376,18 @@ final class DualPreviewView: UIView {
                 let connection = AVCaptureConnection(inputPort: port, videoPreviewLayer: preview)
                 guard self.session.canAddConnection(connection) else { valid = false; break }
                 self.session.addConnection(connection)
+                if position == .front && connection.isVideoMirroringSupported { connection.automaticallyAdjustsVideoMirroring = false; connection.isVideoMirrored = true }
             }
             self.session.commitConfiguration()
-            if valid && self.session.hardwareCost <= 1 { self.session.startRunning(); if !self.session.isRunning { self.fail() } } else { self.fail() }
+            if valid && self.session.hardwareCost <= 1 && self.session.systemPressureCost <= 1 { self.session.startRunning(); if !self.session.isRunning { self.fail() } } else { self.fail() }
         }
     }
-    private func fail() { DispatchQueue.main.async { self.status.text = "双摄暂不可用，请关闭双摄后重试" } }
+    private func fail() { DispatchQueue.main.async { self.status.text = "双摄暂不可用，正在恢复普通相机"; self.onFailure?() } }
     func stop() { work.async { if self.session.isRunning { self.session.stopRunning() } } }
 }
 struct DualPreview: UIViewRepresentable {
-    func makeUIView(context: Context) -> DualPreviewView { let v = DualPreviewView(); v.start(); return v }
+    let onFailure: () -> Void
+    func makeUIView(context: Context) -> DualPreviewView { let v = DualPreviewView(); v.onFailure = onFailure; v.start(); return v }
     func updateUIView(_ uiView: DualPreviewView, context: Context) {}
     static func dismantleUIView(_ uiView: DualPreviewView, coordinator: ()) { uiView.stop() }
 }
@@ -407,7 +423,7 @@ struct CameraScreen: View {
                     if pinchStart == nil { pinchStart = camera.zoom }
                     camera.setZoom((pinchStart ?? 1) * value, animated: false)
                 }.onEnded { _ in pinchStart = nil })
-            if dual { DualPreview().ignoresSafeArea().transition(.opacity) }
+            if dual { DualPreview(onFailure: { withAnimation(motion) { dual = false }; camera.message = "双摄资源不足或设备不可用"; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }).ignoresSafeArea().transition(.opacity) }
             if bodyStyle != .modern && !dual {
                 GeometryReader { geo in
                     let width = max(1, min(geo.size.width - 32, (geo.size.height * 0.56) * bodyStyle.ratio))
@@ -440,8 +456,8 @@ struct CameraScreen: View {
             VStack {
                 HStack {
                     Button { withAnimation(motion) { showBodies = true } } label: { Label(bodyStyle.rawValue, systemImage: "camera") }.modifier(CameraButton()).accessibilityLabel("选择相机")
-                    Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数")
-                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘")
+                    Button { withAnimation(motion) { showPalette = false; showDial = false; showPro.toggle() } } label: { Image(systemName: "slider.horizontal.3") }.modifier(CameraButton()).accessibilityLabel("专业参数").disabled(dual || dualChanging)
+                    Button { withAnimation(motion) { showPro = false; showDial = false; showPalette.toggle() } } label: { Image(systemName: "square.grid.3x3") }.modifier(CameraButton()).accessibilityLabel("摄影风格调色盘").disabled(dual || dualChanging)
                     if camera.flashAvailable {
                         Button { camera.flash.toggle() } label: { Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash") }.modifier(CameraButton()).accessibilityLabel("闪光灯")
                     }
@@ -451,7 +467,7 @@ struct CameraScreen: View {
                             guard !dualChanging, !camera.busy else { return }
                             dualChanging = true
                             if dual { withAnimation(motion) { dual = false }; DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { camera.start(); dualChanging = false } }
-                            else { camera.stop { withAnimation(motion) { dual = true }; dualChanging = false } }
+                            else { withAnimation(motion) { showPro = false; showPalette = false; showDial = false }; camera.stop { withAnimation(motion) { dual = true }; dualChanging = false } }
                         } label: { Image(systemName: dual ? "rectangle.inset.filled.and.person.filled" : "rectangle.on.rectangle").foregroundColor(dual ? .yellow : .white) }.modifier(CameraButton()).accessibilityLabel(dual ? "关闭双摄预览" : "开启双摄预览").disabled(dualChanging)
                     }
                     if camera.photo != nil {
